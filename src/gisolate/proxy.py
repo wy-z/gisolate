@@ -512,9 +512,7 @@ class ProcessProxy(abc.ABC):
                 # Never interpolate e: its __str__ is client code. logging
                 # swallows its own formatting failures; an f-string would not.
                 log.warning("Failed to deserialize response", exc_info=True)
-                result = _internal.ProcessError(
-                    f"Bad response: {type(e).__name__}"
-                )
+                result = _internal.ProcessError(f"Bad response: {type(e).__name__}")
                 ok = False
             if not ok and (tb := _internal.remote_traceback(result)):
                 log.error(f"Remote traceback:\n{tb}")
@@ -551,9 +549,7 @@ class ProcessProxy(abc.ABC):
             generation = self._transport
 
         try:
-            if err := self._send(
-                req_id, method, args, kwargs, deadline, is_owner
-            ):
+            if err := self._send(req_id, method, args, kwargs, deadline, is_owner):
                 if isinstance(err, _internal.ProcessError):
                     raise err
                 self._revive(generation, deadline)

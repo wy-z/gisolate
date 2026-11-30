@@ -148,9 +148,7 @@ class ProcessBridge:
             # failed call, not the caller's exit. ``from None``: rendering the
             # cause would run that same object's __str__.
             log.warning("Failed to deserialize reply", exc_info=True)
-            raise _internal.ProcessError(
-                f"Bad response: {type(e).__name__}"
-            ) from None
+            raise _internal.ProcessError(f"Bad response: {type(e).__name__}") from None
         if status != _workers.OK:
             if tb := _internal.remote_traceback(result):
                 log.error(f"Remote traceback:\n{tb}")

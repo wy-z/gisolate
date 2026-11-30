@@ -108,9 +108,7 @@ def run_in_subprocess(
             # Unpickling runs the target's code here; a SystemExit from it must
             # not escape raw. `from None`: rendering e would run its __str__.
             log.warning("Failed to deserialize subprocess result", exc_info=True)
-            raise _internal.ProcessError(
-                f"Bad result: {type(e).__name__}"
-            ) from None
+            raise _internal.ProcessError(f"Bad result: {type(e).__name__}") from None
         match msg:
             case ("ok", result):
                 return result
