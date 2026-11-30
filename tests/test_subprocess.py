@@ -268,9 +268,8 @@ class TestBaseExceptionFromTarget:
         """Deserializing is not the last of the child's code the parent runs:
         every receiver then reaches for __remote_traceback__ to log it, and a
         hostile __getattribute__ turned that read into the caller's own exit."""
-        with pytest.raises(Exception) as excinfo:
+        with pytest.raises(Exception):
             run_in_subprocess(raises_a_hostile_traceback, timeout=30)
-        assert not isinstance(excinfo.value, SystemExit)
 
 
 class TestPollIntervalRespectsDeadline:

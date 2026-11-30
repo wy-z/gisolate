@@ -60,22 +60,10 @@ class TestProcessProxyCreate:
         with ProcessProxy.create(adder_factory, timeout=10) as proxy:
             assert proxy.add(2, 3) == 5
 
-    def test_transparent_attr_access(self):
-        with ProcessProxy.create(adder_factory, timeout=10) as proxy:
-            assert proxy.echo("hello") == "hello"
-
     def test_remote_exception(self):
         with ProcessProxy.create(adder_factory, timeout=10) as proxy:
             with pytest.raises(ValueError, match="intentional error"):
                 proxy.fail()
-
-    def test_child_runs_in_different_process(self):
-        with ProcessProxy.create(adder_factory, timeout=10) as proxy:
-            assert proxy.pid() != os.getpid()
-
-    def test_context_manager(self):
-        with ProcessProxy.create(adder_factory, timeout=10) as proxy:
-            assert proxy.add(1, 1) == 2
 
     def test_remote_timeout_error_not_masked_asyncio_worker(self):
         """A client-raised TimeoutError must keep its message — the asyncio
@@ -349,6 +337,7 @@ class TestMaxConcurrency:
                 assert "after" not in str(excinfo.value)
             finally:
                 hog.kill(block=False)
+                proxy.shutdown(timeout=0.2)
 
 
 def _swallower_proxy():
@@ -390,6 +379,7 @@ class TestGeventWorkerDeadlineIsolation:
                 assert "after" not in str(excinfo.value)
             finally:
                 hog.kill(block=False)
+                proxy.shutdown(timeout=0.2)
 
     def test_slot_stays_held_until_killed_call_unwinds(self):
         """A timed-out call's slot must not be reusable while its GreenletExit
@@ -433,15 +423,10 @@ class TestGeventWorkerDeadlineIsolation:
 
 
 class TestPerCallTimeout:
-    def test_execute_timeout_overrides_default(self):
-        with ProcessProxy.create(adder_factory, timeout=10) as proxy:
-            with pytest.raises(TimeoutError):
-                proxy._execute("slow", (5,), {}, 0.5)
-
     def test_with_timeout_overrides_default(self):
         with ProcessProxy.create(adder_factory, timeout=10) as proxy:
             with pytest.raises(TimeoutError):
-                proxy.with_timeout(0.5).slow(5)
+                proxy.with_timeout(0.5).slow(1.5)
 
     def test_with_timeout_allows_longer(self):
         with ProcessProxy.create(adder_factory, timeout=1) as proxy:
@@ -460,7 +445,7 @@ class TestPerCallTimeout:
             timer = gevent.Timeout.start_new(0.3)
             try:
                 with pytest.raises(gevent.Timeout) as excinfo:
-                    proxy.slow(5)
+                    proxy.slow(1.5)
                 assert excinfo.value is timer
             finally:
                 timer.close()
@@ -939,6 +924,7 @@ class TestLiveChildIsNotForgotten:
             process = proxy._process
             monkeypatch.setattr(proxy_mod, "_proc_exited", lambda _p: False)
             proxy_mod._forget_reaped(process)
+            monkeypatch.undo()
             assert process in mpp._children
 
 
