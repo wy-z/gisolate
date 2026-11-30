@@ -228,7 +228,7 @@ result = aio.call(handle(payload), timeout=30)      # from any greenlet: blocks 
 aio.stop()
 ```
 
-Both crossings are bounded and cancellable from either side: a timeout, a `gevent.Timeout`, or a killed greenlet cancels the coroutine — and `call()` returns only once the loop has unwound it (a 6s grace bounds a coroutine that ignores cancellation), so the kill it queued for any greenlet it was awaiting has already landed on the caller's hub; a cancelled coroutine kills the greenlet it is awaiting. A loop that dies fails every in-flight `call()` with `LoopStopped`. `run_in_executor` / `asyncio.to_thread` are refused inside the loop while `threading` is monkey-patched — their worker would be a greenlet on the loop's own thread, which cannot run while the loop blocks in `poll()`; use `to_gevent` instead.
+Both crossings are cancellable from either side: a timeout, `gevent.Timeout` or killed greenlet cancels the coroutine, and `call()` returns only once the loop has unwound it (6s grace); a cancelled coroutine kills the greenlet it awaits. A dead loop fails every in-flight `call()` with `LoopStopped`. While `threading` is monkey-patched, `run_in_executor` / `asyncio.to_thread` are refused (their worker would be a greenlet on the loop's own blocked thread) — use `to_gevent`.
 
 ## Child Process Modes
 
@@ -249,7 +249,7 @@ proxy = ProcessProxy.create(factory, patch_kwargs={"thread": False, "os": False}
 
 ### `ProcessProxy`
 
-- **`ProcessProxy.create(factory, *, timeout=24, mp_context=None, patch_kwargs=None)`** — create a proxy without subclassing
+- **`ProcessProxy.create(factory, *, timeout=24, max_concurrency=None, mp_context=None, patch_kwargs=None)`** — create a proxy without subclassing
 - **`proxy.<method>(*args, **kwargs)`** — transparently call any method on the remote object
 - **`ProcessProxy.attach(address, *, timeout=24)`** — proxy a worker hosted by `serve()`; never spawns, and `shutdown()` leaves the worker running
 - **`proxy.restart_process()`** — kill and restart the child process; on an attached proxy there is no process to kill, so it rebuilds the local transport instead
@@ -262,7 +262,7 @@ proxy = ProcessProxy.create(factory, patch_kwargs={"thread": False, "os": False}
 Turn this process into the worker, bound to *address*, for clients that
 `ProcessProxy.attach()`. Blocks until interrupted or terminated.
 
-### `run_in_subprocess(target, args=(), kwargs=None, *, timeout=3600, mp_context=None)`
+### `run_in_subprocess(target, args=(), kwargs=None, *, timeout=3600, mp_context=None, poll_interval=0.1, daemon=True)`
 
 Run a function in an isolated subprocess. Blocks with gevent-safe polling.
 
@@ -309,7 +309,7 @@ Transparent proxy delegating attribute access to a per-thread instance.
 
 POSIX only (a native `socketpair` for the loop's wake-up pipe).
 
-- **`.start()`** / **`.stop(timeout=10.0)`** — start the loop thread (also a context manager). `stop()`'s contract, and all of it: every greenlet a `to_gevent` awaits is killed, including ones created during the teardown, and every other task is cancelled; a call whose coroutine honours the cancellation raises `LoopStopped`, one already handling its own cancellation keeps its cleanup and its own answer (unless that cleanup awaits a `to_gevent`, whose kill ends the call with `LoopStopped`), one that finishes regardless gets its answer; the whole teardown is bounded by a grace (6s), after which a task, async generator or executor thread that has not yielded is abandoned and the loop closed under it. Nothing beyond that is promised for a coroutine that resists its cancellation
+- **`.start()`** / **`.stop(timeout=10.0)`** — start / stop the loop thread (also a context manager). `stop()` kills every greenlet a `to_gevent` awaits and cancels every other task: a call whose coroutine honours the cancellation raises `LoopStopped`, one that finishes anyway gets its answer. The teardown is bounded by a 6s grace, after which whatever has not yielded is abandoned and the loop closed; nothing more is promised for a coroutine that resists cancellation (full contract in the docstring)
 - **`.call(coro, timeout=None)`** — run a coroutine on the loop from a greenlet; raises `WaitTimeout` on timeout and cancels the coroutine whenever the caller leaves early
 - **`await .to_gevent(fn, *args, **kwargs)`** — from the loop: run `fn` in a fresh greenlet on the thread that called in (the starting thread for tasks nobody called in); a killed greenlet raises `GreenletExit` here, a cancelled await kills the greenlet
 
@@ -345,133 +345,60 @@ Configure the default `multiprocessing` context for all proxies (default: `"spaw
 
 ## Note on `multiprocessing` and `__main__`
 
-gisolate children never re-import the caller's `__main__` module: the spawn
-preparation step that would do so is suppressed for the duration of each
-start, so top-level side effects in `main.py` (a `gevent.monkey.patch_all()`,
-say) do not run twice. The flip side is that nothing defined in `__main__`
-exists in the child: the factory itself travels by value, but every name it
-reaches for in `__main__` — a class it instantiates, a helper, a module
-imported there — is a `NameError` in the child. Keep the factory and what it
-uses in an importable module.
+gisolate children never re-import the caller's `__main__`, so its top-level
+side effects (a `gevent.monkey.patch_all()`, say) do not run twice. Only
+gisolate's own starts are affected — the suppression is scoped to the starting
+greenlet or thread, so other `multiprocessing` children keep their `__main__`.
+The flip side: the factory travels by value, but any name it reaches for in
+`__main__` is a `NameError` in the child. Keep the factory and what it uses in
+an importable module.
 
 ## Known limits
 
-These are decisions, not oversights — each one is documented at the site that
-lives with it, and each was reached by measuring the alternative.
+Deliberate trade-offs, each documented at the code it concerns.
 
-**A synchronous client method cannot be stopped (asyncio worker).** Sync methods,
-and a sync `factory()` or `connect()`, run on the default executor. Expiring a
-call's deadline cancels only the awaiting task: the thread runs to completion, so
-its side effects can land after the caller was told it timed out. Bounding it
-would need an executor of our own to join, which every correct client would pay
-for. `max_concurrency` bounds awaiting handlers; a client whose sync methods must
-not overlap needs its own lock. The gevent worker has no such gap — `kill()`
-lands inside client code at its next switch.
-
-**A handler's own cleanup can run after the client is closed.** The shutdown
-cancels outstanding asyncio handlers *before* waiting out a pending client build:
-a handler parked on that build has its wake registered ahead of the teardown's,
-so left uncancelled it resumes first when the build completes and `off_loop`
-submits the very call the shutdown exists to prevent (measured, in an unpatched
-child). A cancelled handler's `finally` may still touch an object that is already
-closed — giving it a step first is the worse trade. The gevent worker's mirror is
-a handler whose lock wake outruns the kill batch's `GreenletExit` (both are hub
-callbacks, FIFO): a `stopping` fence set between the drain giving up and the kill
-is re-checked at admission's last yield-free instant, so that wake refuses
-instead of starting a call after the grace.
-
-**`serve()` has no hard shutdown bound (asyncio worker).** After the six-second
-drain, `asyncio.run` cancels what is left and waits for it with no timeout of its
-own, so a coroutine that swallows its cancellation holds the host open. A spawned
-`ProcessProxy` worker has the bound its parent's terminate/kill gives it; an
-in-process host does not. The teardown's own join of a pending client build is
-bounded at six seconds, after which that client is lost rather than closed.
-
-**Two microsecond windows on an `ipc://` socket file.** A replacement that binds
-between our bind and the claim's `stat` is recorded as ours; one that binds
-between release's `stat` and its `unlink` is removed by us. libzmq exposes no
-descriptor for the listening socket, so there is nothing to `fstat` instead of
-the path, and closing either window needs a lock protocol an address cannot
-carry. What the claim does buy is the difference between "wrong whenever anyone
-rebinds" and "wrong only inside that window".
-
-**A revival is not bounded by the call that triggered it.** When `execute()`
-finds the worker dead it rebuilds it, and the spawn takes what it takes — the
-call's deadline bounds the marshal, which is a queue we do not control, but not
-the shared work of starting a child. `restart_cooldown` bounds how often an owner
-pays for it.
-
-**`ProcessBridge` belongs to one thread.** `start()` and `close()` carry no
-synchronization, and the ZMQ socket, the serving greenlet and the reader task are
-all single-thread constructs. Concurrent `call()` from many coroutines on the
-owning thread is supported and is what the send lock is for; use `ProcessProxy`
-when calls must come from several threads.
-
-**A custom multiprocessing launcher can strand a child if `Process.start()`
-raises after creating it.** `start()` is not atomic: CPython's POSIX spawn
-creates the OS child, records its pid and sentinel, and only then writes the
-bootstrap payload. gisolate recovers and reaps that case for the standard POSIX
-`spawn` and `fork` launchers, which record the pid before anything fallible.
-`forkserver` is not covered: it reads the pid last, after the request that
-already created the child, so a failure before that leaves a child gisolate can
-neither name nor signal. A custom `mp_context` whose `Process`/`Popen` creates a child and
-then raises without exposing its handle may leave that child running, or a
-zombie, until the parent exits. gisolate does not call `waitpid(-1)`, because
-that would consume the exit status of children owned by the host application.
-
-**Build a `ProcessProxy` on the thread whose hub you want it on — in practice the
-main one.** The owner is the thread that constructed it, and its socket, reader
-and lifecycle calls belong to that thread's hub; but the marshal other threads
-use to reach it targets the MAIN hub. Construct one on a native thread and those
-two disagree, which for a ZMQ socket is undefined behaviour rather than a slow
-path. Calling and restarting FROM other threads is supported and is what the
-marshal is for.
-
-**A `ProcessProxy` that is dropped rather than shut down is never collected.**
-Its reader greenlet holds the proxy, and the hub holds the reader, so nothing
-finalizes: the child, the socket and its file all stay until the process exits.
-`shutdown()` — or the context manager — is the lifecycle; `__del__` is a
-best-effort backstop for the cases that do reach it, such as a start that failed
-after publishing. Breaking the cycle would mean a weak reference re-resolved on
-every iteration of the reader, paid by every correct user.
-
-**A subscriber handler that never returns outlives its `close()`.** The reader
-stops with its generation, but a handler already running is not killed — it holds
-the callback it was given, and a close/start cycle can leave one abandoned batch
-per generation. The same cooperative limit as the executor thread above: nothing
-can stop code that will not stop itself.
-
-**A subscriber handler that never returns also stops the stream.** Each batch of
-handlers is waited for before the next receive, on both runtimes, because the
-alternative was measured and worse: draining ahead of the handlers defeats SUB's
-receive queue and PUB's high-water mark — the two things that answer a handler
-slower than the stream — and turns a slow handler into unbounded live greenlets,
-each holding its payload. A handler that never returns therefore wedges its
-subscriber; a handler that is merely slow gets backpressure, which is the design.
-
-**An async `factory()` or `connect()` that never finishes poisons its worker.**
-The one client build is never cancelled and never retried while in flight: a
-caller's expiring deadline abandons only its own wait. Retrying instead was the
-original bug — two clients built for one worker, and a close racing a connect
-that cancellation cannot reach (the executor thread above) — and each retry of a
-hanging build stacks another unstoppable thread. Every call times out against
-the same build; restarting the worker is the recovery, as it is for a hung sync
-build.
-
-**Reaping a stranded child is not bounded.** In the one launch path with a pid
-but no sentinel, gisolate kills the child and waits for it, and that wait has no
-timeout — a child SIGKILLed while in uninterruptible kernel I/O holds up the
-start that found it. There is no partial answer here: leaving early makes it a
-zombie nothing owns.
-
-**`ipc://@name` leaks its socket file off Linux.** On Linux that is an abstract
-endpoint with no filesystem entry; elsewhere `@` is an ordinary path character,
-and rather than risk deleting a stranger's file we leak ours.
-
-**`serve()` trusts whoever can connect.** The wire is unauthenticated pickle and
-an empty frame stops the worker, so the socket's directory is the access control.
-A spawned `ProcessProxy` gets this for free — its addresses live in a per-uid
-directory created `0700`.
+- **Asyncio worker: what it cannot interrupt.** Sync methods and a sync
+  `factory()`/`connect()` run on the default executor: an expired deadline
+  abandons the wait, not the thread, so side effects can land after the caller
+  saw a timeout, and `max_concurrency` counts handlers, not those threads (a
+  client whose sync methods must not overlap needs its own lock). A client
+  build that never finishes is never cancelled or retried — every call times
+  out against it until the worker is restarted. On shutdown, a cancelled
+  handler's `finally` may run after the client is closed, and `serve()` has no
+  hard bound: past the 6s drain, a coroutine that swallows its cancellation
+  holds the host open. The gevent worker has no executor gap: `kill()` lands
+  inside client code at its next switch.
+- **A subscriber handler that never returns wedges its subscriber.** Each batch
+  of handlers is awaited before the next receive, so a slow handler gets
+  backpressure from SUB's queue and PUB's high-water mark; one that never
+  returns stops the stream, and `close()` does not kill it.
+- **Construct a `ProcessProxy` on the main thread.** Its socket, reader and
+  lifecycle belong to the constructing thread's hub, but other threads marshal
+  to the MAIN hub; built on a native thread, the two disagree (undefined
+  behaviour for a ZMQ socket). Calling and restarting from any thread is fine.
+- **`ProcessBridge` belongs to one thread.** `start()`/`close()` are
+  unsynchronized; concurrent `call()` from coroutines on the owning thread is
+  supported. Use `ProcessProxy` when calls come from several threads.
+- **A `ProcessProxy` dropped without `shutdown()` is never collected.** The hub
+  holds its reader and the reader holds it, so child, socket and socket file
+  live until process exit; `__del__` is a best-effort backstop only.
+- **A revival is not bounded by the call that triggers it.** The deadline
+  bounds the marshal, not the respawn; `restart_cooldown` bounds how often.
+- **An interrupt inside `Process.start()` can orphan the worker.** One (e.g.
+  Ctrl-C) landing after the child's bootstrap payload is written but before
+  multiprocessing publishes the process handle leaves a live worker and its
+  socket file — the same end state as SIGKILL of the parent. One landing during
+  the payload write leaves a child that exits once the parent exits.
+- **Under `patch_all`, a child that dies before reading a bootstrap payload
+  larger than the pipe buffer can leave the parent blocked in
+  `Process.start()`.** gevent defers `os.close`, so the write gets no EPIPE.
+  Reach: `run_in_subprocess` with multi-MB arguments.
+- **`ipc://` socket files:** a rebind inside microsecond windows around our
+  claim or release can be taken for ours; `ipc://@name` leaks its file off
+  Linux, where `@` is an ordinary path character.
+- **`serve()` trusts whoever can connect.** The wire is unauthenticated pickle
+  and an empty frame stops the worker, so the socket's directory is the access
+  control. A spawned `ProcessProxy` gets a per-uid `0700` directory for free.
 
 ## License
 
