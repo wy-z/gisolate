@@ -351,7 +351,7 @@ class TestZmqTransportClose:
                 raise gevent.Timeout(0.01)
 
         transport = _internal.ZmqTransport(
-            None, HangingCtx(), f"ipc://{path}", _internal.IpcLease.private(f"ipc://{path}")
+            None, HangingCtx(), _internal.IpcLease.private(f"ipc://{path}")
         )
         with pytest.raises(gevent.Timeout):
             transport.close()
@@ -490,9 +490,9 @@ class TestReleaseRetries:
         assert not sock_file.exists()
 
     def test_a_second_close_retries_a_failed_release(self, monkeypatch):
-        """close() commits _closed before the release, so a transient failure
-        there had no retry path: the owners had already detached the
-        transport, and every later close() returned at the flag."""
+        """A transient failure in close()'s release had no retry path: the
+        owners had already detached the transport, and every later close()
+        returned early."""
         import pathlib
 
         sock_file = pathlib.Path(
@@ -570,6 +570,6 @@ class TestCloseOrder:
 
         # Held through the assert: dropping it would run __del__'s lease
         # retry and append a fourth event before we look.
-        transport = ZmqTransport(FakeSock(), FakeCtx(), "ipc://order-test", FakeLease())
+        transport = ZmqTransport(FakeSock(), FakeCtx(), FakeLease())
         transport.close()
         assert order == ["sock", "release", "term"]

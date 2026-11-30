@@ -198,16 +198,13 @@ class ZmqTransport:
     """
 
     sock: Any
-    address: str
 
-    __slots__ = ("sock", "address", "_ctx", "_lease", "_closed")
+    __slots__ = ("sock", "_ctx", "_lease")
 
-    def __init__(self, sock: Any, ctx: Any, address: str, lease: IpcLease):
+    def __init__(self, sock: Any, ctx: Any, lease: IpcLease):
         self.sock = sock
         self._ctx = ctx
-        self.address = address
         self._lease = lease
-        self._closed = False
 
     def __del__(self):
         # The lease only: a full close would reach sockets whose loop or hub
@@ -244,7 +241,7 @@ class ZmqTransport:
         """
         import zmq
 
-        carrier = cls(None, None, address, IpcLease.none())
+        carrier = cls(None, None, IpcLease.none())
         rollback_lease = IpcLease.private(address) if bind else IpcLease.none()
         sock = ctx = None
         bound = False
@@ -288,12 +285,8 @@ class ZmqTransport:
         reason — whatever brought us here is the diagnostic, and a failing close
         must neither replace it nor cost us the term().
         """
-        if self._closed:
-            # The lease keeps its claim through a failed release, and this is
-            # the retry: everything else here really is done once.
-            self._lease.release()
-            return
-        self._closed = True
+        # A second close finds sock and context gone and reaches only the
+        # lease, which keeps its claim through a failed release: the retry.
         sock, ctx, lease = self.sock, self._ctx, self._lease
         self.sock = self._ctx = None
         try:

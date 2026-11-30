@@ -748,9 +748,7 @@ class TestCrossThreadCalls:
         proxy = ProcessProxy.create(adder_factory, timeout=10)
         proxy.shutdown()  # tears down the live process: _transport=None, _pending cleared
         stub = MagicMock()
-        proxy._transport = _internal.ZmqTransport(
-            stub, None, "ipc:///stub", _internal.IpcLease.none()
-        )
+        proxy._transport = _internal.ZmqTransport(stub, None, _internal.IpcLease.none())
 
         # Stale: req_id not pending -> dropped.
         proxy._raw_send(123, [b"a", b"b"])

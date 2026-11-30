@@ -23,7 +23,7 @@ from .helpers import (
 def _fake_transport(sock):
     """A transport around a stand-in socket, for the paths a real ZMQ socket
     cannot be driven into."""
-    return ZmqTransport(sock, None, _make_addr(), IpcLease.none())
+    return ZmqTransport(sock, None, IpcLease.none())
 
 
 def _make_addr():

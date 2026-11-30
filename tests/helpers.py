@@ -349,7 +349,7 @@ def wait_bound(proxy, timeout=10):
 
     import gevent
 
-    path = proxy._transport.address.removeprefix("ipc://")
+    path = proxy._lease._path
     deadline = time.monotonic() + timeout
     while not os.path.exists(path):
         assert time.monotonic() < deadline, "worker never bound its socket"
