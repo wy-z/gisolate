@@ -192,7 +192,7 @@ def run_in_subprocess(
             # its __str__ in whatever prints the traceback.
             log.warning("Failed to deserialize subprocess result", exc_info=True)
             raise _internal.ProcessError(
-                f"Bad result: {_internal.type_name(e)}"
+                f"Bad result: {type(e).__name__}"
             ) from None
         match msg:
             case ("ok", result):

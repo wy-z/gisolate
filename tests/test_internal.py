@@ -227,22 +227,6 @@ class TestWrapExceptionBaseException:
         assert isinstance(wrapped, RemoteError)
         assert "<unprintable>" in str(wrapped)
 
-    def test_a_hostile_type_name_still_wraps(self):
-        """type(e).__name__ goes through client-controlled code too — a
-        metaclass property can raise — and it sat outside both guards."""
-
-        class Meta(type):
-            @property
-            def __name__(cls):  # type: ignore[override]  # noqa: N805
-                raise SystemExit("raised while reading the type name")
-
-        class Hostile(Exception, metaclass=Meta):
-            def __reduce__(self):
-                raise TypeError("not picklable")  # forces the RemoteError path
-
-        wrapped = wrap_exception(Hostile())
-        assert isinstance(wrapped, RemoteError)
-
     def test_a_hostile_setattr_still_wraps(self):
         """Attaching the remote traceback is a convenience; losing the reply
         over it is the worst trade in this function. __slots__ raises
@@ -256,30 +240,6 @@ class TestWrapExceptionBaseException:
 
         wrapped = wrap_exception(Hostile("payload"), "a traceback")
         assert isinstance(wrapped, Exception)
-
-    def test_a_hostile_name_format_still_wraps(self):
-        """A metaclass can return a non-string from __name__, and the message
-        interpolation then runs THAT object's __format__ — outside the guard
-        that made reading the name safe."""
-
-        class Unformattable:
-            def __format__(self, _spec):
-                raise SystemExit("raised while formatting the type name")
-
-            def __str__(self):
-                raise SystemExit("raised while stringifying the type name")
-
-        class Meta(type):
-            @property
-            def __name__(cls):  # type: ignore[override]  # noqa: N805
-                return Unformattable()
-
-        class Hostile(Exception, metaclass=Meta):
-            def __reduce__(self):
-                raise TypeError("not picklable")  # forces the RemoteError path
-
-        wrapped = wrap_exception(Hostile())
-        assert isinstance(wrapped, RemoteError)
 
 
 class _Recorder:

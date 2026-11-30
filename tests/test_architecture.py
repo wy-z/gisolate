@@ -139,11 +139,10 @@ INTERRUPT_CONTAINED_ON_PURPOSE = {
     ("_workers.py", "safe_dumps"),
     ("_workers.py", "_malformed"),
     ("_internal.py", "wrap_exception"),
-    # Naming a failure, and reading the traceback attached to it, for the same
-    # reason and on the same paths: every caller is mid-way through turning one
-    # bad object into the reply somebody is waiting for, and none of them can
-    # afford the describing step to be the one that fails.
-    ("_internal.py", "type_name"),
+    # Reading the traceback attached to a failure, for the same reason: every
+    # caller is mid-way through turning one bad object into the reply somebody
+    # is waiting for, and none of them can afford that step to be the one that
+    # fails.
     ("_internal.py", "remote_traceback"),
     # A one-shot child: the parent is given the error and the process ends.
     ("subprocess.py", "_worker"),

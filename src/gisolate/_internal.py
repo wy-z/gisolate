@@ -376,27 +376,13 @@ def require_ipc(address: str, who: str) -> None:
         )
 
 
-def type_name(e: BaseException) -> str:
-    """The failure's class name — or a placeholder, because reading it is client
-    code: a metaclass can make ``__name__`` a property that raises, or return
-    something whose ``__format__`` does. Every site that names a failure it did
-    not raise is a site that must not fail while doing so.
-    """
-    try:
-        name = type(e).__name__
-    except BaseException:  # noqa: BLE001
-        return "UnknownError"
-    return name if isinstance(name, str) else "UnknownError"
-
-
 def remote_traceback(exc: Any) -> str | None:
     """The traceback attached to a failure that came off the wire, if any.
 
-    Guarded for the same reason :func:`type_name` is, one step later: the reply
-    deserialized, which proves nothing about READING it. A ``__getattribute__``
-    of the sender's own making runs here, and every receiver in this package
-    reaches for this attribute to log it — behind the guard that had just made
-    the deserialize safe.
+    Guarded: the reply deserialized, which proves nothing about READING it. A
+    ``__getattribute__`` of the sender's own making runs here, and every
+    receiver in this package reaches for this attribute to log it — behind the
+    guard that had just made the deserialize safe.
     """
     try:
         tb = getattr(exc, "__remote_traceback__", None)
@@ -424,18 +410,12 @@ def wrap_exception(e: BaseException, tb_str: str | None = None) -> Exception:
         # the last step before an error reply goes on the wire: a __str__ that
         # raises would strand the caller with no reply at all. Same width and
         # same reason as the probe above.
-        name = type_name(e)
+        name = type(e).__name__
         try:
             detail = str(e)
         except BaseException:  # noqa: BLE001
             detail = "<unprintable>"
-        try:
-            # Both parts are real strings by now, so only their SIZE can fail
-            # this — a client's __str__ can return as much text as it likes.
-            # The fallback is literals only, so it cannot raise in turn.
-            exc = RemoteError(f"{name}: {detail}", name)
-        except BaseException:  # noqa: BLE001
-            exc = RemoteError("UnknownError: <unprintable>", "UnknownError")
+        exc = RemoteError(f"{name}: {detail}", name)
     if tb_str:
         # Not just AttributeError: __slots__ is the ordinary reason this fails,
         # but a custom __setattr__ can raise anything, and losing the reply over

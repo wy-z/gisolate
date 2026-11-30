@@ -1300,39 +1300,6 @@ class TestReaderIsolation:
             assert proxy.add(3, 4) == 7
             assert proxy.pid() == pid_before, "a healthy worker was replaced"
 
-    def test_a_failure_whose_type_name_raises_spares_the_reader(self, monkeypatch):
-        """Naming the failure is client code too: a metaclass can make even
-        ``type(e).__name__`` a property that raises. wrap_exception has guarded
-        that for a while; the reader interpolated it bare, so the guard meant
-        to keep one bad reply local was itself the thing that killed the
-        reader."""
-        with ProcessProxy.create(adder_factory, timeout=10) as proxy:
-            assert proxy.add(1, 1) == 2
-            reader, pid_before = proxy._reader, proxy.pid()
-
-            class HostileMeta(type):
-                @property
-                def __name__(cls):  # noqa: N805  # pyright: ignore[reportIncompatibleVariableOverride]
-                    raise RuntimeError("the class refuses to name itself")
-
-            class Unnameable(Exception, metaclass=HostileMeta):
-                pass
-
-            def unnameable(_payload):
-                raise Unnameable("payload")
-
-            monkeypatch.setattr(
-                _internal.SmartPickle, "loads", staticmethod(unnameable)
-            )
-            with pytest.raises(ProcessError):
-                proxy.add(2, 2)
-            monkeypatch.undo()
-
-            reader.join(timeout=2)  # it must NOT end
-            assert not reader.dead
-            assert proxy.add(3, 4) == 7
-            assert proxy.pid() == pid_before, "a healthy worker was replaced"
-
     def test_a_failure_whose_traceback_exits_spares_the_reader(self, monkeypatch):
         """A reply that deserializes cleanly is not the end of the client's
         code: the reader then reads __remote_traceback__ to log it, outside

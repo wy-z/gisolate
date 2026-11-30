@@ -186,7 +186,7 @@ class ProcessBridge:
             # __str__ in whatever prints the traceback.
             log.warning("Failed to deserialize reply", exc_info=True)
             raise _internal.ProcessError(
-                f"Bad response: {_internal.type_name(e)}"
+                f"Bad response: {type(e).__name__}"
             ) from None
         if status != _workers.OK:
             if tb := _internal.remote_traceback(result):

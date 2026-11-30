@@ -899,7 +899,7 @@ class ProcessProxy(abc.ABC):
                 # not.
                 log.warning("Failed to deserialize response", exc_info=True)
                 result = _internal.ProcessError(
-                    f"Bad response: {_internal.type_name(e)}"
+                    f"Bad response: {type(e).__name__}"
                 )
                 ok = False
             if not ok and (tb := _internal.remote_traceback(result)):
