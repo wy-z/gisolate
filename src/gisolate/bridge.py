@@ -248,6 +248,14 @@ class ProcessBridge:
             # later start()'s socket.
             sock = transport.sock
 
+            def send(identity: bytes, req_id: bytes, ok: bool, data: Any) -> None:
+                resp, ok = _workers.safe_dumps(data, ok)
+                with send_lock:
+                    with contextlib.suppress(zmq_mod.ZMQError):
+                        sock.send_multipart(
+                            [identity, req_id, _workers.OK if ok else _workers.ERR, resp]
+                        )
+
             def _handle(identity: bytes, req_id: bytes, payload: bytes) -> None:
                 import traceback
 
@@ -262,12 +270,7 @@ class ProcessBridge:
                 except BaseException as exc:
                     data = _internal.wrap_exception(exc, traceback.format_exc())
                     ok = False
-                resp, ok = _workers.safe_dumps(data, ok)
-                with send_lock:
-                    with contextlib.suppress(zmq_mod.ZMQError):
-                        sock.send_multipart(
-                            [identity, req_id, _workers.OK if ok else _workers.ERR, resp]
-                        )
+                send(identity, req_id, ok, data)
         except BaseException:
             # A failing prelude releases the claim, as the loop's failure does.
             if transport is self._transport:
@@ -297,14 +300,7 @@ class ProcessBridge:
                     # One request's failure, not the server's. Answered under
                     # the send lock: a green multipart send yields between
                     # frames, and interleaving would corrupt both replies.
-                    resp, _ok = _workers.safe_dumps(
-                        _internal.wrap_exception(exc), False
-                    )
-                    with send_lock:
-                        with contextlib.suppress(zmq_mod.ZMQError):
-                            sock.send_multipart(
-                                [identity, req_id, _workers.ERR, resp]
-                            )
+                    send(identity, req_id, False, _internal.wrap_exception(exc))
         except BaseException:
             # A real mid-serve failure: release the claim so start() can
             # rebuild, and stay loud. Guarded: after close()'s kill the

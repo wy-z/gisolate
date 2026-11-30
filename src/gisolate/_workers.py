@@ -336,21 +336,15 @@ def asyncio_worker(cfg: WorkerConfig):
         try:
             if (connect := getattr(c, "connect", None)) is not None:
                 await off_loop(connect)
-        except asyncio.CancelledError:
+        except BaseException as exc:
             # Cancelled by teardown: no close, since an executor connect may
             # still be acquiring what it would release; that client is lost. A
             # CancelledError merely leaked by client code is a failed connect.
             task = asyncio.current_task()
-            if task is None or task.cancelling():
+            if isinstance(exc, asyncio.CancelledError) and (
+                task is None or task.cancelling()
+            ):
                 raise
-            try:
-                await _dispose(c)
-            except KeyboardInterrupt:
-                raise
-            except BaseException:  # noqa: BLE001
-                pass
-            raise
-        except BaseException:
             # The build failure is the answer; a failing close must not replace it.
             try:
                 await _dispose(c)
@@ -422,19 +416,17 @@ def asyncio_worker(cfg: WorkerConfig):
                 result = _internal.wrap_exception(e, traceback.format_exc())
             else:
                 result = TimeoutError(f"{method} timed out")
-        except Exception as e:
-            result = _internal.wrap_exception(e, traceback.format_exc())
         except KeyboardInterrupt:
             raise
-        except asyncio.CancelledError as e:
-            # Ours (loop shutdown) only if this task has a cancellation request;
-            # a CancelledError leaked by client code is a failed call and still
-            # gets a reply.
-            task = asyncio.current_task()
-            if task is None or task.cancelling():
-                raise
-            result = _internal.wrap_exception(e, traceback.format_exc())
         except BaseException as e:
+            # A CancelledError is ours (loop shutdown) only if this task has a
+            # cancellation request; one leaked by client code is a failed call
+            # and still gets a reply.
+            task = asyncio.current_task()
+            if isinstance(e, asyncio.CancelledError) and (
+                task is None or task.cancelling()
+            ):
+                raise
             result = _internal.wrap_exception(e, traceback.format_exc())
         await send(sock, identity, req_id, ok, result)
 
