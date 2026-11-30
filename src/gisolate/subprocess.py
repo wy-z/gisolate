@@ -1,5 +1,6 @@
 """Run a function in an isolated subprocess with gevent-safe polling."""
 
+import contextlib
 import logging
 import time
 from typing import Any, Callable
@@ -66,32 +67,20 @@ def run_in_subprocess(
     def cleanup():
         # Each step guarded separately, as in proxy's _cleanup_process.
         try:
-            try:
+            with contextlib.suppress(Exception):
                 parent_conn.close()
-            except Exception:
-                pass
-            try:
+            with contextlib.suppress(Exception):
                 child_conn.close()
-            except Exception:
-                pass
             if not proxy._proc_exited(proc):
-                try:
+                with contextlib.suppress(Exception):
                     proc.terminate()
-                except Exception:
-                    pass
-            try:
+            with contextlib.suppress(Exception):
                 proc.join(timeout=2)
-            except Exception:
-                pass
             if not proxy._proc_exited(proc):
-                try:
+                with contextlib.suppress(Exception):
                     proc.kill()
-                except Exception:
-                    pass
-                try:
+                with contextlib.suppress(Exception):
                     proc.join(timeout=1)
-                except Exception:
-                    pass
         finally:
             proxy._forget_reaped(proc)
 

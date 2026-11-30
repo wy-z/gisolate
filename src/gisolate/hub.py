@@ -177,9 +177,7 @@ def spawn_on_main_hub(func: Callable, *args, **kwargs) -> None:
     def runner():
         try:
             func(*args, **kwargs)
-        except gevent.GreenletExit:
-            raise
-        except KeyboardInterrupt:
+        except (gevent.GreenletExit, KeyboardInterrupt):
             raise
         except BaseException:
             # Nowhere to record it, and gevent would forward a SystemExit to

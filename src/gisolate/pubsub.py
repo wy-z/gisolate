@@ -593,9 +593,7 @@ class ProcessSubscriber(_PubSubBase):
                 if inspect.iscoroutine(result):
                     with contextlib.suppress(Exception):
                         result.close()
-        except gevent.GreenletExit:
-            raise
-        except KeyboardInterrupt:
+        except (gevent.GreenletExit, KeyboardInterrupt):
             raise
         except BaseException:
             # BaseException: gevent forwards a greenlet's SystemExit to the

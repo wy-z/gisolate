@@ -144,9 +144,7 @@ def gevent_worker(cfg: WorkerConfig, patch_kwargs: dict):
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"{method} timed out")
             return True, fn(*args, **kwargs)
-        except gevent.GreenletExit:
-            raise
-        except KeyboardInterrupt:
+        except (gevent.GreenletExit, KeyboardInterrupt):
             raise
         except BaseException as e:
             # BaseException: a client's escaping gevent.Timeout still gets a reply.

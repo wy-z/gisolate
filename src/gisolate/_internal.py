@@ -237,27 +237,21 @@ class ZmqTransport:
         sock, ctx, lease = self.sock, self._ctx, self._lease
         self.sock = self._ctx = None
         try:
-            try:
+            with contextlib.suppress(Exception):
                 if sock is not None:
                     sock.close(linger=0)
-            except Exception:
-                pass
         finally:
             try:
                 # Before term(), a switch point: a blind rollback lease held
                 # across it would widen its unlink window from microseconds.
                 lease.release()
             finally:
-                try:
+                with contextlib.suppress(Exception):
                     if ctx is not None:
                         ctx.term()
-                except Exception:
-                    pass
 
 
-_suppress_main: contextvars.ContextVar[bool] = contextvars.ContextVar(
-    "gisolate_suppress_main", default=False
-)
+_suppress_main = contextvars.ContextVar("gisolate_suppress_main", default=False)
 if "_real_get_preparation_data" not in globals():  # reload() keeps this dict
     _real_get_preparation_data = mp_spawn.get_preparation_data
 

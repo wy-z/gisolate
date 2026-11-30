@@ -1,6 +1,7 @@
 """ProcessProxy: transparent method proxy to an isolated child process."""
 
 import abc
+import contextlib
 import functools
 import itertools
 import logging
@@ -96,31 +97,23 @@ def _forget_reaped(process: Any) -> None:
     if not _proc_exited(process):
         # Outlived the kill (uninterruptible I/O, descheduled). Grace before
         # deciding: one exiting just after this check would never be released.
-        try:
+        with contextlib.suppress(Exception):
             multiprocessing.connection.wait([process.sentinel], timeout=1.0)
-        except Exception:
-            pass
         if not _proc_exited(process):
             return
     # Exited is not reaped: join() reaps a zombie nobody else did (and untracks
     # it), so whatever stays tracked below really was someone else's reap.
-    try:
+    with contextlib.suppress(Exception):
         process.join(timeout=0)
-    except Exception:
-        pass
-    try:
+    with contextlib.suppress(Exception):
         popen = process._popen
         if popen is not None and popen.returncode is None:
             # Closes the sentinel pipe; util.Finalize makes it idempotent.
             finalizer = getattr(popen, "finalizer", None)
             if finalizer is not None:
                 finalizer()
-    except Exception:
-        pass
-    try:
+    with contextlib.suppress(Exception):
         multiprocessing.process._children.discard(process)  # type: ignore[attr-defined]
-    except Exception:
-        pass
 
 
 def _attached_client_factory() -> Any:
@@ -336,12 +329,10 @@ class ProcessProxy(abc.ABC):
                 # Best-effort, before close(linger=0) drops unsent frames.
                 # NOBLOCK: a backpressured DEALER would hang the hub, and a full
                 # queue means the child is stuck anyway; terminate/kill follows.
-                try:
+                with contextlib.suppress(zmq.ZMQError):
                     transport.sock.send_multipart(
                         [b"0", _workers.SHUTDOWN], zmq.NOBLOCK
                     )
-                except zmq.ZMQError:
-                    pass
             if graceful and process is not None:
                 deadline = time.monotonic() + timeout
                 while time.monotonic() < deadline and not _proc_exited(process):
@@ -356,31 +347,21 @@ class ProcessProxy(abc.ABC):
         # can raise anything): whichever fails, the escalation after it still
         # runs, and so does _forget_reaped.
         try:
-            try:
+            with contextlib.suppress(Exception):
                 process.join(timeout=0.3)
-            except Exception:
-                pass
             # Sentinel, not is_alive(): after a stolen reap the pid may be
             # recycled, and a signal would hit an innocent process.
             if not _proc_exited(process):
-                try:
+                with contextlib.suppress(Exception):
                     process.terminate()
-                except Exception:
-                    pass
-                try:
+                with contextlib.suppress(Exception):
                     process.join(timeout=0.5)
-                except Exception:
-                    pass
                 if not _proc_exited(process) and process.pid:
                     log.warning("Process did not terminate, sending SIGKILL")
-                    try:
+                    with contextlib.suppress(OSError):
                         os.kill(process.pid, signal.SIGKILL)
-                    except OSError:
-                        pass
-                    try:
+                    with contextlib.suppress(Exception):
                         process.join(timeout=0.5)
-                    except Exception:
-                        pass
         finally:
             _forget_reaped(process)
 
