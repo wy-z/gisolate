@@ -135,24 +135,14 @@ def run_in_subprocess(
     # One-way: os.pipe() fds stay blocking under patch_all, where a duplex
     # Pipe's socketpair() comes back non-blocking and send_bytes() can raise.
     parent_conn, child_conn = mp.Pipe(duplex=False)
+    proc = mp.Process(
+        target=_worker,
+        args=(child_conn, target, args, kwargs or {}),
+        daemon=daemon,
+    )
     try:
-        proc = mp.Process(
-            target=_worker,
-            args=(child_conn, target, args, kwargs or {}),
-            daemon=daemon,
-        )
         with _internal.suppress_main_reimport():
             proc.start()
-    except BaseException:
-        # start() can fail (an unpicklable target under spawn), and the cleanup
-        # below never runs: close both ends here.
-        try:
-            parent_conn.close()
-        finally:
-            child_conn.close()
-        raise
-    try:
-        # Inside the try, so a failing close still reaches the cleanup.
         child_conn.close()
         while time.monotonic() < deadline:
             if (result := try_recv()) is not _EMPTY:

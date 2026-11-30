@@ -62,11 +62,18 @@ class TestRunInSubprocess:
 
 
 class TestStartFailureCleanup:
-    def test_a_failed_start_closes_both_pipe_ends(self, spawn_ctx):
-        """A failing proc.start() (an unpicklable target under spawn) must not leave
-        both pipe ends open for as long as the traceback lives."""
-        with pytest.raises(Exception) as excinfo:
-            run_in_subprocess(lambda: 1, mp_context=spawn_ctx, timeout=5)
+    @pytest.mark.parametrize("target", [lambda: 1, slow_func])
+    def test_a_failed_start_closes_both_pipe_ends(self, spawn_ctx, monkeypatch, target):
+        """A failing proc.start() (an unpicklable target under spawn), or an interrupt
+        right after it, must leave neither pipe end open nor the child running."""
+
+        def start(proc):
+            multiprocessing.process.BaseProcess.start(proc)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(spawn_ctx.Process, "start", start)
+        with pytest.raises(BaseException) as excinfo:
+            run_in_subprocess(target, mp_context=spawn_ctx, timeout=5)
         # Walk the traceback the way a caller holding the exception would.
         frames = []
         tb = excinfo.tb
@@ -81,6 +88,8 @@ class TestStartFailureCleanup:
         ]
         assert conns, "the repro must actually reach the pipe frames"
         assert all(c.closed for c in conns)
+        procs = [f.f_locals["proc"] for f in frames if "proc" in f.f_locals]
+        assert procs and all(_proc_exited(p) for p in procs)
 
 
 class TestInterruptedCleanup:
