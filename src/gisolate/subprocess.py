@@ -207,7 +207,6 @@ def run_in_subprocess(
             child_conn.close()
         raise
 
-    proxy._launch_recoverably(proc)
     try:
         with _internal.suppress_main_reimport():
             proc.start()
@@ -216,22 +215,10 @@ def run_in_subprocess(
         # usual way — and the cleanup below never runs, so both ends of the pipe
         # stay open for as long as the caller keeps the traceback. Repeat that
         # and the process runs out of descriptors.
-        #
-        # start() can also fail AFTER creating the child: _launch_recoverably
-        # leaves the handle that makes it reachable, and nothing else ever
-        # would. That branch goes through the same cleanup the successful path
-        # uses — it closes both pipe ends itself, each step guarded, so a
-        # close that raises cannot skip the kill after it, which is exactly
-        # what the sequential closes here used to do.
-        if getattr(proc, "_popen", None) is not None:
-            proxy._detached(cleanup)
-        else:
-            # No child: cleanup would trip over a Process that never started
-            # (join asserts on it), so only the pipes need closing.
-            try:
-                parent_conn.close()
-            finally:
-                child_conn.close()
+        try:
+            parent_conn.close()
+        finally:
+            child_conn.close()
         raise
     try:
         # Inside the try: this close failing must still reach the cleanup —

@@ -1,13 +1,11 @@
 """ProcessProxy: transparent method proxy to an isolated child process."""
 
 import abc
-import contextlib
 import functools
 import itertools
 import logging
 import multiprocessing
 import multiprocessing.connection
-import multiprocessing.context
 import multiprocessing.process
 import os
 import signal
@@ -62,191 +60,6 @@ def _proc_exited(process: Any) -> bool:
         return bool(multiprocessing.connection.wait([process.sentinel], timeout=0))
     except (OSError, ValueError):
         return True  # sentinel closed/invalid: no live child behind it
-
-
-try:  # POSIX only: a non-POSIX or custom launcher keeps the limitation
-    from multiprocessing.popen_fork import Popen as _StdlibForkPopen
-    from multiprocessing.popen_spawn_posix import Popen as _StdlibSpawnPopen
-except ImportError:  # pragma: no cover - Windows
-    _StdlibForkPopen = _StdlibSpawnPopen = object
-
-
-# Children whose failed-launch reap was interrupted: pid -> when to give up.
-# Registered before the blocking reap even starts, so an interrupt landing
-# anywhere inside it leaves the obligation recorded for the next launch's
-# sweep. The deadline bounds how long a raw integer is trusted: a pid whose
-# zombie somebody else collected (libev's default-loop SIGCHLD handler reaps
-# too) can be RECYCLED, and a sweep still waitpid-ing that number would
-# consume an unrelated child's exit. Wrapping the whole pid space through
-# this process's children inside a minute is not a real schedule; holding
-# the number for hours would make it one. Dict ops are GIL-atomic, and the
-# sweep copies before iterating.
-_orphans: dict[int, float] = {}
-
-
-def _reap_orphans() -> None:
-    """Collect exits stranded by an interrupted failed-launch reap."""
-    for pid, give_up in list(_orphans.items()):
-        try:
-            # Deadline FIRST, and an expired pid is given back UNPROBED: the
-            # probe is itself a waitpid, which is exactly the alias the
-            # deadline exists to prevent.
-            if time.monotonic() >= give_up:
-                _orphans.pop(pid, None)
-            elif os.waitpid(pid, os.WNOHANG)[0] != 0:
-                _orphans.pop(pid, None)
-        except KeyboardInterrupt:
-            raise
-        except ChildProcessError:
-            _orphans.pop(pid, None)  # collected by someone else; done
-        except Exception:
-            pass  # only ECHILD proves the obligation gone; retry next launch
-
-
-def _publish_failed_launch(popen: Any, process_obj: Any) -> None:
-    """Hand back a child whose launch raised after creating it.
-
-    ``Process.start()`` is not atomic. Both stdlib POSIX launchers record the
-    pid and then the sentinel, and ``BaseProcess.start()`` publishes ``_popen``
-    and registers ``_children`` only once the launcher has RETURNED — so a
-    failure in between (the child OOM-killed during bootstrap) strands a child
-    nothing can reach: not multiprocessing, not the Process, not us.
-
-    Measured, with a child multiprocessing never learned about: nobody reaps
-    it, so it is a zombie until this process exits. And if the payload did
-    arrive it may be RUNNING, holding the address whose cleanup this path used
-    to skip.
-
-    With a sentinel, the child is published and registered — registered because
-    our own kill grace can give up, and in ``_children`` the interpreter's exit
-    handler finishes what it could not. Without one it is killed and reaped on
-    the spot instead: the pid is recorded first and is all that takes, while
-    every cleanup path here joins, and join reads the sentinel that is missing.
-
-    ``waitpid(-1)`` is not an alternative: it would consume the exit status of
-    children belonging to the host application.
-    """
-    pid = getattr(popen, "pid", None)
-    if pid is None:
-        return
-    if getattr(popen, "sentinel", None) is None:
-        # Finished here rather than handed on: every cleanup path in this
-        # package joins, and join reads the sentinel this launcher never got to
-        # set. The pid is all a kill and a reap need, and the child cannot be
-        # doing anything worth keeping — it is still waiting on the bootstrap
-        # it will never receive.
-        killed = False
-        try:
-            os.kill(pid, signal.SIGKILL)
-            killed = True
-        except Exception:
-            pass
-        # Reaped only when the kill took: waitpid(pid, 0) blocks, and blocking
-        # on a child the kill did NOT reach waits on a bootstrap that will
-        # never finish. A child whose kill failed leaks instead — the bounded
-        # loss, and the README's unbounded-reap limit covers the rest.
-        if killed:
-            # Registered BEFORE the wait, so an interrupt landing anywhere in
-            # the reap — including between the bytecodes of the reap's own
-            # recovery — leaves the obligation recorded: skipping it stranded
-            # a zombie nothing else can collect, since _popen was never
-            # published. Best-effort, because tracking must not fail the
-            # recovery it serves. What stays unregistered is an interrupt
-            # landing before this very statement — the same unavoidable class
-            # as one landing before the kill above, where the child leaks
-            # alive instead.
-            try:
-                _orphans[pid] = time.monotonic() + 60.0
-            except Exception:
-                pass
-            try:
-                os.waitpid(pid, 0)
-                _orphans.pop(pid, None)
-            except KeyboardInterrupt:
-                # The operator's, and it goes through — after one bounded
-                # WNOHANG try, no sleep: the exit is normally already there,
-                # but (0, 0) means "not waitable NOW", so a miss keeps the
-                # registration for the next launch's sweep instead.
-                try:
-                    deadline = time.monotonic() + 0.05
-                    while time.monotonic() < deadline:
-                        if os.waitpid(pid, os.WNOHANG)[0] != 0:
-                            _orphans.pop(pid, None)
-                            break
-                except Exception:
-                    pass  # still registered; the sweep owns it now
-                raise
-            except ChildProcessError:
-                _orphans.pop(pid, None)  # collected by someone else; done
-            except Exception:
-                pass  # still registered; the sweep owns it now
-        return
-    try:
-        process_obj._popen = popen
-        process_obj._sentinel = popen.sentinel
-        multiprocessing.process._children.add(process_obj)  # type: ignore[attr-defined]
-    except Exception:
-        pass
-
-
-class _RecoverLaunch:
-    """Mixin publishing the child when the launch fails after creating it.
-
-    Module level, not a closure, because spawn pickles the Process object and
-    everything on it — including this launcher, which travels by reference.
-    """
-
-    def __init__(self, process_obj):
-        try:
-            super().__init__(process_obj)  # type: ignore[misc]
-        except BaseException:
-            _publish_failed_launch(self, process_obj)
-            raise
-
-
-class _RecoverableSpawnPopen(_RecoverLaunch, _StdlibSpawnPopen):  # type: ignore[misc,valid-type]
-    pass
-
-
-class _RecoverableForkPopen(_RecoverLaunch, _StdlibForkPopen):  # type: ignore[misc,valid-type]
-    pass
-
-
-def _recoverable_launchers() -> dict:
-    """Stdlib launcher -> ours, for the ones whose ordering makes recovery work.
-
-    forkserver is absent on purpose: it reads the pid LAST, after the request
-    that already created the child, so a failure before that leaves a child we
-    can neither name nor signal. The README says so.
-    """
-    if _StdlibSpawnPopen is object:
-        return {}
-    mapping = {}
-    with contextlib.suppress(Exception):
-        mapping[multiprocessing.context.SpawnProcess._Popen] = _RecoverableSpawnPopen
-        mapping[multiprocessing.context.ForkProcess._Popen] = _RecoverableForkPopen
-    return mapping
-
-
-_RECOVERABLE_LAUNCHERS = _recoverable_launchers()
-
-
-def _launch_recoverably(process: Any) -> None:
-    """Install a recovering launcher when this Process uses a stdlib one.
-
-    Keyed on the launcher itself, not on a reported start method: a custom
-    context may answer "spawn" while launching its own way — passing
-    descriptors, or doing setup of its own — and replacing that would start a
-    child without it.
-    """
-    # Every launch first collects what an interrupted recovery left registered.
-    _reap_orphans()
-    ours = _RECOVERABLE_LAUNCHERS.get(getattr(type(process), "_Popen", None))
-    if ours is None:
-        return
-    with contextlib.suppress(Exception):
-        # An instance attribute: BaseProcess.start() calls ``self._Popen(self)``.
-        process._Popen = ours
 
 
 def _detached(fn: Callable[[], Any]) -> None:
@@ -437,22 +250,16 @@ class ProcessProxy(abc.ABC):
                         if transport is not None:
                             transport.close()
                     finally:
-                        # On the handle, not on a flag set after start()
-                        # returned: start() can fail AFTER creating the child,
-                        # and _launch_recoverably is what leaves that handle
-                        # behind. A Process that never launched has none, which
-                        # is the join()-asserts case the flag used to stand in
-                        # for.
+                        # On the handle: a Process that never launched has
+                        # none, and join() asserts on it.
                         if getattr(process, "_popen", None) is not None:
                             self._cleanup_process(process)
                 finally:
-                    # Released whether or not a handle survived. The child is
-                    # dead by now either way — cleaned up above, or killed and
-                    # reaped where the launcher had no sentinel to publish — and
-                    # it may have bound the address before dying, which a fork
-                    # child does immediately. The address is ours alone, a uuid
-                    # in a per-uid directory, so this is the last chance anyone
-                    # has to remove it.
+                    # Released whether or not a handle survived: a child
+                    # cleaned up above may have bound the address before dying,
+                    # which a fork child does immediately. The address is ours
+                    # alone, a uuid in a per-uid directory, so this is the last
+                    # chance anyone has to remove it.
                     lease.release()
 
             try:
@@ -488,7 +295,6 @@ class ProcessProxy(abc.ABC):
                     process = mp_ctx.Process(
                         target=worker, daemon=cls.daemon, args=args
                     )
-                    _launch_recoverably(process)
                     with _internal.suppress_main_reimport():
                         process.start()
                     log.info(f"ProcessProxy started: pid={process.pid}, ctx={mp_ctx}")
