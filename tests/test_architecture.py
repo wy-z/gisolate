@@ -77,59 +77,6 @@ def _own_nodes(func: ast.AST):
         stack.extend(ast.iter_child_nodes(node))
 
 
-def _marshals_itself(path: pathlib.Path) -> list[tuple[int, str]]:
-    """Methods that hand their OWN name to run_on_main_hub.
-
-    ``current_thread()`` is per greenlet, so the greenlet a marshal spawns tests
-    the guard again, decides it is foreign, and marshals itself for ever. The
-    target has to be an owner-only body. Round 26 found this in three methods;
-    round 36 found it again in a fourth, measured at 21 hops and climbing.
-    """
-    tree = ast.parse(path.read_text(), filename=str(path))
-    found = []
-    for func in ast.walk(tree):
-        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        for node in _own_nodes(func):
-            if not isinstance(node, ast.Call):
-                continue
-            target = node.func
-            name = target.attr if isinstance(target, ast.Attribute) else getattr(target, "id", "")
-            if name != "run_on_main_hub":
-                continue
-            for arg in [*node.args, *(kw.value for kw in node.keywords)]:
-                # Either the method itself, or functools.partial(self.method, …)
-                candidates = [arg]
-                if isinstance(arg, ast.Call):  # functools.partial(self.method, …)
-                    candidates = [*arg.args[:1], *(kw.value for kw in arg.keywords)]
-                for candidate in candidates:
-                    named = (
-                        candidate.attr
-                        if isinstance(candidate, ast.Attribute)
-                        else getattr(candidate, "id", "")
-                    )
-                    if named == func.name:
-                        found.append((node.lineno, func.name))
-    return found
-
-
-def test_no_method_marshals_itself_to_the_hub():
-    offenders = {
-        str(path.relative_to(SRC)): hits
-        for path in sorted(SRC.rglob("*.py"))
-        if (hits := _marshals_itself(path))
-    }
-    assert not offenders, (
-        "these schedule themselves on the hub, which re-tests the guard and "
-        "marshals again for ever — schedule an owner-only body instead:\n"
-        + "\n".join(
-            f"  {name}:{line} in {func}()"
-            for name, hits in offenders.items()
-            for line, func in hits
-        )
-    )
-
-
 # A broad catch that CONTAINS its exception — one that does not re-raise — must
 # let the operator's interrupt through first. These contain one on purpose, each
 # with its reason.

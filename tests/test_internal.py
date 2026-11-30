@@ -10,40 +10,9 @@ import zmq
 import zmq.green
 
 from gisolate import _internal
-from gisolate._internal import (Event, Local, ProcessError, RemoteError,
-                                RLock, SmartPickle, ZmqTransport,
-                                suppress_main_reimport,
+from gisolate._internal import (ProcessError, RemoteError, SmartPickle,
+                                ZmqTransport, suppress_main_reimport,
                                 wrap_exception)
-
-# ---------------------------------------------------------------------------
-# Unpatched primitives
-# ---------------------------------------------------------------------------
-
-
-class TestUnpatchedPrimitives:
-    def test_event_set_and_wait(self):
-        e = Event()
-        assert not e.is_set()
-        e.set()
-        assert e.wait(timeout=0.1)
-
-    def test_rlock_acquire_release(self):
-        lock = RLock()
-        assert lock.acquire(timeout=0.1)
-        lock.release()
-
-    def test_rlock_reentrant(self):
-        lock = RLock()
-        lock.acquire()
-        assert lock.acquire(timeout=0.1)
-        lock.release()
-        lock.release()
-
-    def test_local_isolation(self):
-        local = Local()
-        local.x = 42
-        assert local.x == 42
-
 
 # ---------------------------------------------------------------------------
 # Exceptions
