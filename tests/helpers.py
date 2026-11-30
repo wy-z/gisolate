@@ -272,11 +272,11 @@ def suicide():
     os.kill(os.getpid(), signal.SIGKILL)
 
 
-def serve_adder(address, patch_kwargs=None):
+def serve_adder(address):
     """Host entry point: this process BECOMES the worker (see gisolate.serve)."""
     import gisolate
 
-    gisolate.serve(adder_factory, address, patch_kwargs=patch_kwargs)
+    gisolate.serve(adder_factory, address)
 
 
 class Marker:
@@ -720,29 +720,3 @@ class UnwindOrder:
 def unwind_order_factory():
     _unwind_order.clear()
     return UnwindOrder()
-
-
-class AsyncUnwindMarker:
-    """The same order, in the runtime whose kill is task.cancel()."""
-
-    def __init__(self, path):
-        self.path = path
-
-    def _mark(self, what):
-        with open(self.path, "a") as f:
-            f.write(what + "\n")
-
-    async def wait_forever(self):
-        import asyncio
-
-        try:
-            await asyncio.sleep(120)
-        finally:
-            self._mark("handler")
-
-    def close(self):
-        self._mark("close")
-
-
-def async_unwind_marker(path):
-    return AsyncUnwindMarker(path)

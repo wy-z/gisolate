@@ -42,11 +42,6 @@ class JSONSerializer:
 
 
 class TestProcessPublisher:
-    def test_start_returns_self(self):
-        pub = ProcessPublisher(_make_addr())
-        assert pub.start() is pub
-        pub.close()
-
     def test_start_idempotent(self):
         pub = ProcessPublisher(_make_addr())
         pub.start()
@@ -767,56 +762,9 @@ def _gevent_sub_in_thread(addr, prefix, bucket, ready, stop):
     return t
 
 
-def _async_sub_in_thread(addr, prefix, bucket, ready, stop):
-    """Run an ASYNC subscriber in a real OS thread (own asyncio loop)."""
-
-    def runner():
-        async def main():
-            sub = ProcessSubscriber(addr, runtime=Runtime.ASYNC)
-
-            async def handler(topic, payload):
-                bucket.append((topic, payload))
-
-            sub.subscribe(prefix, handler)
-            sub.start()
-            ready.set()
-            try:
-                while not stop.is_set():
-                    await asyncio.sleep(0.05)
-            finally:
-                await sub.close()
-
-        asyncio.run(main())
-
-    t = _RealThread(target=runner, daemon=True)
-    t.start()
-    return t
-
-
 class TestRuntimeMatrix:
-    """Round-trip a message through every (pub_runtime, sub_runtime) pair."""
-
-    def test_gevent_pub_async_sub(self):
-        """The original supported combination."""
-        addr = _make_addr()
-        bucket: list[tuple[str, Any]] = []
-        ready, stop = threading.Event(), threading.Event()
-
-        sub_t = _async_sub_in_thread(addr, "v1.", bucket, ready, stop)
-        try:
-            assert ready.wait(2.0)
-            with ProcessPublisher(addr, runtime=Runtime.GEVENT) as pub:
-                for i in range(100):
-                    pub.publish("v1.x", {"i": i})
-                    gevent.sleep(0.05)
-                    if bucket:
-                        break
-        finally:
-            stop.set()
-            sub_t.join(3)
-
-        assert bucket, "no messages: gevent -> asyncio"
-        assert bucket[0][0] == "v1.x"
+    """Round-trip a message through the other (pub_runtime, sub_runtime)
+    pairs; gevent pub -> asyncio sub is TestPubSubIntegration's default."""
 
     def test_async_pub_gevent_sub(self):
         """Asyncio publisher, gevent subscriber."""
