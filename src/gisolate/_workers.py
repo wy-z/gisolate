@@ -22,8 +22,6 @@ OK = b"\x01"
 ERR = b"\x00"
 SHUTDOWN = b""
 
-ID_MASK = 0xFFFFFFFFFFFFFFFF
-
 # The teardown's graces: how long in-flight handlers get before what is left is
 # killed or cancelled, and then how long the one client build (never cancelled)
 # gets before it is abandoned. Module attributes so a test can shorten them.

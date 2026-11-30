@@ -195,7 +195,6 @@ class TestProcessSubscriberLifecycle:
             sub.start()
         assert sub._transport is None
         assert sub._reader is None
-        assert not sub._started
 
 
 # ---------------------------------------------------------------------------
@@ -280,7 +279,6 @@ class TestPubSubIntegration:
 
             sub._read_loop_async = hijacked  # type: ignore[method-assign]
             sub.start()
-            assert sub._started is False
             assert sub._transport is None
 
         asyncio.run(main())
@@ -480,7 +478,6 @@ class TestPubSubIntegration:
                     captured["entered"] = True
                     await sub.close()
                     captured["after_close_transport"] = sub._transport
-                    captured["after_close_started"] = sub._started
 
                 sub.subscribe("v1.x.", handler)
                 sub.start()
@@ -511,7 +508,6 @@ class TestPubSubIntegration:
                 # Give close() a moment to finish cleanup.
                 gevent.sleep(0.3)
                 assert captured["after_close_transport"] is None
-                assert captured["after_close_started"] is False
         finally:
             stop.set()
             thread.join(timeout=3)
@@ -1050,7 +1046,7 @@ class TestHandlerExitIsolation:
 
 class TestSubscriberSpawnRefused:
     def test_a_refused_spawn_leaves_the_subscriber_startable(self, monkeypatch):
-        """_started and the transport are published before the reader exists, so
+        """The transport is published before the reader exists, so
         a spawn that refuses left the subscriber claiming to be up with nothing
         reading — and start() no-ops on the retry. Its async twin already rolled
         this back."""
@@ -1065,7 +1061,7 @@ class TestSubscriberSpawnRefused:
         sub = ProcessSubscriber(_make_addr(), runtime=Runtime.GEVENT)
         with pytest.raises(RuntimeError, match="refused"):
             sub.start()
-        assert not sub._started and sub._transport is None
+        assert sub._transport is None
 
         monkeypatch.undo()
         sub.start()  # and the retry works
@@ -1144,7 +1140,7 @@ class TestPublishGenerationBound:
         fresh = pub._transport
         stale.join(timeout=2)
         try:
-            assert pub._started and pub._transport is fresh, (
+            assert pub._transport is fresh, (
                 "the stale closer tore down the restarted generation"
             )
         finally:

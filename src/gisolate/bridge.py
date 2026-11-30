@@ -117,7 +117,7 @@ class ProcessBridge:
                 self._read_responses(self._transport)
             )
 
-        req_id = (next(self._req_id) & _workers.ID_MASK).to_bytes(8)
+        req_id = next(self._req_id).to_bytes(8)
         fut: asyncio.Future[tuple[bytes, bytes]] = (
             asyncio.get_running_loop().create_future()
         )

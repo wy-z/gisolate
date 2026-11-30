@@ -726,7 +726,7 @@ class ProcessProxy(abc.ABC):
         deadline = time.monotonic() + rpc_timeout
         self._ensure_running(deadline)
 
-        req_id = next(self._counter) & _workers.ID_MASK
+        req_id = next(self._counter)
         is_owner = _internal.current_thread() is self._owner
         ar = gevent.event.AsyncResult() if is_owner else hub.AsyncResult()
         with self._lock:
