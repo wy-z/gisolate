@@ -296,9 +296,7 @@ class Marker:
 def serve_marker(address, path):
     """Host entry point serving a Marker (see gisolate.serve).
 
-    One slot on purpose: a later call cannot answer while an earlier one is
-    still running, which lets a test use a reply as a barrier.
-    """
+    One slot on purpose: a reply doubles as a barrier."""
     import functools
 
     import gisolate
@@ -310,10 +308,8 @@ def serve_marker(address, path):
 def host_process(spawn_ctx, target, address, *args):
     """Run a serve() host for the duration of a test.
 
-    The host binds a fixed path and nothing in gisolate unlinks it — an
-    attached client must not, and a terminated host cannot — so the test that
-    chose the path is what clears it.
-    """
+    Nothing unlinks its fixed path (attached clients must not, a terminated host
+    cannot), so the test that chose the path clears it."""
     from gisolate.proxy import _proc_exited
 
     proc = spawn_ctx.Process(target=target, args=(address, *args), daemon=True)
@@ -321,30 +317,22 @@ def host_process(spawn_ctx, target, address, *args):
     try:
         yield proc
     finally:
-        # Sentinel-gated like ProcessProxy._cleanup_process, and for the same
-        # reason: under a gevent parent the child's reap can be stolen, leaving
-        # is_alive() true over a pid that now belongs to someone else.
+        # Sentinel-gated like ProcessProxy._cleanup_process: a stolen reap leaves is_alive() true.
         if not _proc_exited(proc):
             proc.terminate()
             proc.join(timeout=5)
         if not _proc_exited(proc):
             proc.kill()
             proc.join(timeout=5)
-        # Never unlink out from under a live host: the next test picks a fresh
-        # path, so a survivor would linger unnamed and unnoticed.
+        # Never unlink out from under a live host.
         if _proc_exited(proc):
             with contextlib.suppress(OSError):
                 os.unlink(address.removeprefix("ipc://"))
 
 
 def wait_bound(proxy, timeout=10):
-    """Block until the worker has bound its socket.
-
-    Call deadlines are stamped by the caller, so on a cold proxy the child's
-    startup spends the budget of the very first call. A test that needs a short
-    deadline to land somewhere specific (inside a slow connect(), say) has to
-    wait out the boot first, or it measures process startup instead.
-    """
+    """Block until the worker has bound its socket, so a short deadline measures
+    the call and not process startup (deadlines are stamped by the caller)."""
     import time
 
     import gevent
@@ -582,8 +570,7 @@ _exited_once: list[int] = []
 
 def exit_once_factory():
     """Exits the process the first time it is called — what a client library
-    does about configuration it does not like. SystemExit inside a task is
-    re-raised into the event loop, which is how it used to end the worker."""
+    does about configuration it does not like."""
     import sys
 
     if not _exited_once:
@@ -639,11 +626,7 @@ def _exit_while_unpickling():
 
 
 class ExitsWhenUnpickled:
-    """Serializes cleanly; reconstructing it in the RECEIVER raises SystemExit.
-
-    Both directions of a hop run client code, and only the sending one had a
-    total error path.
-    """
+    """Serializes cleanly; reconstructing it in the RECEIVER raises SystemExit."""
 
     def __reduce__(self):
         return (_exit_while_unpickling, ())
@@ -654,12 +637,8 @@ def returns_a_value_that_exits_on_arrival():
 
 
 class ExitsOnSecondPickle(Exception):
-    """Serializes once, then exits.
-
-    wrap_exception's probe proves an exception pickles ONCE. The error reply is
-    then serialized a second time, outside every guard — where a reducer that
-    answers differently, or a MemoryError on a large error object, escapes.
-    """
+    """Serializes once, then exits: passes wrap_exception's one-shot probe, fails
+    the error reply's second serialization."""
 
     calls = 0
 
@@ -678,11 +657,7 @@ class FailsToSerializeHostilely:
 
 
 class HostileTraceback(Exception):
-    """Pickles fine; reading its remote traceback exits the reader.
-
-    Deserialization succeeding is not the end of the client's code — every
-    receiver then reaches for ``__remote_traceback__`` to log it.
-    """
+    """Pickles fine; reading its remote traceback exits the reader."""
 
     def __getattribute__(self, name):
         if name == "__remote_traceback__":

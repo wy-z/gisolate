@@ -1,26 +1,19 @@
 """Rules that hold across the package, checked instead of remembered.
 
-Everything else here tests behaviour. These test shape — because the bugs
-they stand for were never a wrong line, they were a site that forgot a rule
-written down in somebody else's comment.
-"""
+These test shape, not behaviour: the bugs they stand for were a site that
+forgot a rule written down in somebody else's comment."""
 
 import ast
 import pathlib
 
 SRC = pathlib.Path(__file__).resolve().parent.parent / "src" / "gisolate"
 
-# Acquiring a ZMQ transport by hand is four lines that must not be written
-# again: a context, a socket, LINGER, a bind or connect — plus, on the bind
-# side, the inode to release later. Every one of those has been forgotten at
-# some site at some point.
+# Acquiring a ZMQ transport by hand (context, socket, LINGER, bind/connect, and
+# on the bind side the inode to release) must not be written again.
 ACQUISITION = {"Context", "socket", "bind", "connect"}
 
-# _internal owns the carrier. Tests may still drive raw sockets — that is what
-# a test double is for — so only the package itself is scanned, all of it:
-# rglob, because a subpackage added later is exactly where this would be
-# forgotten. By path, not by name: a second file called _internal.py in a
-# subpackage would otherwise exempt itself.
+# _internal owns the carrier. Only the package is scanned, recursively and by
+# path, so a subpackage's own _internal.py cannot exempt itself.
 OWNER = SRC / "_internal.py"
 
 
@@ -40,16 +33,8 @@ def _acquisitions(path: pathlib.Path) -> list[tuple[int, str]]:
 def test_only_internal_acquires_a_zmq_transport():
     """A new subsystem cannot quietly grow its own sock/ctx pair.
 
-    ZmqTransport is only a carrier for the rules — it makes them easy to
-    follow, it cannot make them followed. This is what notices when a site
-    does not.
-
-    It catches forgetting, not evading: a call reached through an alias
-    (``make = ctx.socket``) or through getattr passes. That is the honest
-    limit of reading the syntax, and the case worth catching is the one where
-    somebody writes the four familiar lines again without thinking about the
-    fifth.
-    """
+    Catches forgetting, not evading: a call through an alias
+    (``make = ctx.socket``) or getattr passes."""
     offenders = {
         str(path.relative_to(SRC)): hits
         for path in sorted(SRC.rglob("*.py"))
@@ -77,31 +62,23 @@ def _own_nodes(func: ast.AST):
         stack.extend(ast.iter_child_nodes(node))
 
 
-# A broad catch that CONTAINS its exception — one that does not re-raise — must
-# let the operator's interrupt through first. These contain one on purpose, each
-# with its reason.
+# A broad catch that CONTAINS its exception (does not re-raise) must let the
+# interrupt through first. These contain one on purpose.
 INTERRUPT_CONTAINED_ON_PURPOSE = {
-    # Formatting an error reply, where letting the interrupt out would lose the
-    # reply the caller is owed and the operator's next Ctrl-C still lands.
+    # Formatting an error reply: the caller is owed it.
     ("_workers.py", "safe_dumps"),
     ("_workers.py", "_malformed"),
     ("_internal.py", "wrap_exception"),
-    # Reading the traceback attached to a failure, for the same reason: every
-    # caller is mid-way through turning one bad object into the reply somebody
-    # is waiting for, and none of them can afford that step to be the one that
-    # fails.
+    # Reading the traceback attached to a failure, mid-way through building the reply.
     ("_internal.py", "remote_traceback"),
     # A one-shot child: the parent is given the error and the process ends.
     ("subprocess.py", "_worker"),
-    # GC context: an exception escaping __del__ is printed and swallowed by
-    # the interpreter anyway, and there is no caller for the interrupt to
-    # reach — re-raising would only lose the teardown below the catch (the
-    # socket for the proxy, the lease's last retry for the transport).
+    # GC context: nothing above __del__ can receive the interrupt, and re-raising
+    # would lose the teardown below the catch.
     ("proxy.py", "__del__"),
     ("_internal.py", "__del__"),
-    # A raw native thread (not a greenlet on a hub): no operator interrupt is
-    # ever raised there, and the gevent-side results it relays to are the only
-    # way out — re-raising would only skip the exit signal below the catch.
+    # A raw native thread: no interrupt is raised there, and re-raising would
+    # skip the exit signal below the catch.
     ("asyncio_thread.py", "_run"),
     ("asyncio_thread.py", "_close"),
 }
@@ -152,9 +129,7 @@ def _unguarded_broad_catches(path: pathlib.Path) -> list[tuple[int, str]]:
                 continue
             if _reraises(node.handlers[broad]):
                 continue  # the interrupt passes through with everything else
-            # The earlier clause must RE-RAISE, not merely exist: an
-            # `except KeyboardInterrupt: pass` above the broad catch is the
-            # same containment wearing the guard's shape.
+            # The earlier clause must RE-RAISE, not merely exist.
             if not any(
                 "KeyboardInterrupt" in names and _reraises(node.handlers[i])
                 for i, names in enumerate(caught[:broad])
@@ -164,15 +139,12 @@ def _unguarded_broad_catches(path: pathlib.Path) -> list[tuple[int, str]]:
 
 
 def test_a_broad_catch_lets_the_operators_interrupt_through():
-    """Measured: a real SIGINT is raised in whatever greenlet is running on the
-    main OS thread, so it lands inside client code rather than in the main
-    greenlet. A bare ``except BaseException`` there absorbs Ctrl-C — four
-    consecutive rounds went site by site fixing exactly that.
+    """A real SIGINT is raised in whatever greenlet is running on the main OS
+    thread, so it lands inside client code: a bare ``except BaseException``
+    there absorbs Ctrl-C.
 
-    Reads ``except`` clauses only: a ``contextlib.suppress(BaseException)``
-    would pass. Every current use of that is a teardown path releasing
-    resources, where there is nothing left to interrupt.
-    """
+    Reads ``except`` clauses only: ``contextlib.suppress(BaseException)`` would
+    pass; every current use is a teardown path with nothing left to interrupt."""
     offenders = {
         str(path.relative_to(SRC)): hits
         for path in sorted(SRC.rglob("*.py"))

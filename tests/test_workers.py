@@ -86,9 +86,8 @@ class TestSafeClose:
         safe_close(BadClient())  # should not raise
 
     def test_looking_the_method_up_raises(self):
-        """The lookup is the client's code too — a __getattr__ or a property
-        runs here. Outside the guard, a SystemExit from it left serve() instead
-        of staying the client's own cleanup decision."""
+        """The lookup is the client's code too (__getattr__, property): a SystemExit
+        from it must stay the client's cleanup decision, not leave serve()."""
 
         class HostileLookup:
             def __getattr__(self, name):
@@ -99,10 +98,8 @@ class TestSafeClose:
 
 class TestSafeDumpsBaseException:
     def test_a_base_exception_from_serialization_becomes_a_reply(self):
-        """Last step before a reply goes on the wire. A __reduce__ raising a
-        BaseException — or a SIGINT landing here — used to kill the handler
-        with nothing sent, and in the asyncio worker a SystemExit escaping a
-        task takes the whole worker down."""
+        """Last step before a reply goes on the wire: a __reduce__ raising a
+        BaseException must not kill the handler with nothing sent."""
 
         class Hostile:
             def __reduce__(self):
@@ -113,11 +110,9 @@ class TestSafeDumpsBaseException:
         assert isinstance(payload, bytes) and payload
 
     def test_a_reply_that_cannot_be_serialized_either_still_becomes_one(self):
-        """The error reply is serialized a SECOND time, outside the guard that
-        made the first one safe. wrap_exception only proves the exception
-        pickles ONCE — a reducer that answers differently on the next call, or
-        a MemoryError on a large error object, escaped from there and killed
-        the handler with nothing sent."""
+        """The error reply is serialized a SECOND time, outside the guard that made
+        the first safe: a reducer answering differently, or a MemoryError, must not
+        kill the handler with nothing sent."""
         ExitsOnSecondPickle.calls = 0
 
         payload, ok = safe_dumps(FailsToSerializeHostilely(), True)
@@ -127,8 +122,8 @@ class TestSafeDumpsBaseException:
 
 class TestMalformedRequest:
     def test_an_unprintable_parse_failure_still_becomes_a_reply(self):
-        """_malformed runs in the request loop, and repr() is the client's code
-        as much as str() is: letting it out ends the worker for every client."""
+        """_malformed runs in the request loop and repr() is the client's code: it
+        must not end the worker for every client."""
 
         class Unprintable(Exception):
             def __repr__(self):
@@ -141,10 +136,9 @@ class TestMalformedRequest:
 
 class TestTeardownOutlivesTheClient:
     def test_a_close_that_raises_still_releases_the_transport(self, monkeypatch):
-        """The client's close() is the last user code the worker runs. Under
-        serve() no process exit follows it, so a BaseException escaping it —
-        an expiring shutdown hook — stranded the ROUTER socket and its context
-        on a host that goes on to restart the worker."""
+        """The client's close() is the last user code the worker runs: a
+        BaseException escaping it (an expiring hook) must not strand the ROUTER and
+        its context on a host that restarts the worker."""
         import gevent
         import zmq.green
 
@@ -178,9 +172,8 @@ class TestTeardownOutlivesTheClient:
 
 class TestStragglingHandlers:
     def test_a_handler_outliving_the_join_is_stopped(self, monkeypatch):
-        """The worker loop is not followed by a process exit under serve(): a
-        handler still running when it returns holds the old client and goes on
-        producing side effects for a host that has already moved on."""
+        """A handler still running when the worker loop returns must be killed: under
+        serve() no process exit follows."""
         import gevent
 
         from .helpers import _worker_ticks, ticker_factory
@@ -206,10 +199,8 @@ class TestStragglingHandlers:
             assert len(_worker_ticks) == settled, "the handler outlived the worker"
 
     def test_the_client_closes_only_after_the_stragglers_unwind(self, monkeypatch):
-        """kill() SCHEDULES the GreenletExit; it does not deliver it. Closing
-        the client in the next statement therefore ran the client's own close()
-        while a handler was still in its finally — cleaning up against the
-        object being closed."""
+        """kill() SCHEDULES the GreenletExit: the client's close() must not run
+        while a handler is still in its finally."""
         import gevent
 
         from .helpers import _unwind_order, unwind_order_factory
@@ -230,9 +221,8 @@ class TestStragglingHandlers:
     def test_a_worker_killed_mid_join_still_releases_the_transport(
         self, monkeypatch
     ):
-        """The teardown join is a switch point, and under serve() nothing
-        follows this loop: a host killing the greenlet it ran serve() in left
-        the ROUTER and its context open, with peers still connected."""
+        """The teardown join is a switch point: a host killing the serve() greenlet
+        must not leave the ROUTER and context open."""
         import gevent
         import zmq.green
 
@@ -275,11 +265,9 @@ class TestStragglingHandlers:
 
 class TestBuildCancelledAtTeardown:
     def test_close_never_precedes_the_connect_it_would_release(self, tmp_path, monkeypatch):
-        """Past the teardown join, asyncio.run cancels the build — but off_loop
-        runs a synchronous connect where cancellation does not reach. Treating
-        that cancellation as a failed connect closed the client before it had
-        anything to release, and the fd its thread went on to open was left
-        with a close that had already happened."""
+        """Past the teardown join asyncio.run cancels the build, but off_loop's
+        synchronous connect keeps running: that cancellation must not be treated as
+        a failed connect, or the fd it then opens is left unclosed."""
         import functools
 
         import gevent
@@ -311,11 +299,9 @@ class TestBuildCancelledAtTeardown:
 
 class TestClientExitOnClose:
     def test_it_does_not_end_the_serve_host(self):
-        """A client calling sys.exit(2) in its own cleanup is that client's
-        decision. Under serve() the worker had already released everything, and
-        letting it out ended a host that an `except Exception` restart loop
-        could not even catch. Run in a child, because without the fix the
-        SystemExit escapes to whatever process runs it."""
+        """A client calling sys.exit(2) in its own cleanup is its own decision and
+        must not end the serve() host. Run in a child, since failure escapes to
+        whoever runs it."""
         import subprocess
         import sys
         import tempfile
@@ -378,23 +364,16 @@ class TestAsyncioTeardown:
         self, tmp_path
     ):
         """Two teardowns of the asyncio worker, run in a child with no monkey
-        patching — the worker's real shape. In a patched host the executor's
-        threads are greenlets nothing drives, so the drain schedule never
-        happens there; and a build that failed before connect() let the
-        never-connects case pass too. Every witness below is asserted PRESENT
-        so an empty marker or an early failure can never pass.
+        patching (the worker's real shape: in a patched host executor threads are
+        greenlets nothing drives). Every witness is asserted PRESENT so an empty
+        marker or an early failure cannot pass.
 
-        drain: the teardown's wait for the build can complete it — and the
-        shield's wake was registered before that wait's, so a handler parked
-        on the build resumes AHEAD of teardown and submits the very call
-        shutdown exists to prevent, into an object _dispose is about to
-        close. Handlers are cancelled BEFORE the build wait instead.
+        drain: handlers parked on the build are cancelled BEFORE the build wait,
+        else one resumes ahead of teardown and submits a call into an object
+        _dispose is about to close.
 
-        never: the build is shielded, so it is never cancelled — an ordinary
-        async connect() waiting on something that never arrives is not the
-        swallow-your-cancellation case, and an unbounded teardown join means
-        serve() never returns at all. A spawned child hides this: its parent
-        terminates it either way."""
+        never: the build is shielded and never cancelled, so an ordinary async
+        connect() that never completes must not make the teardown join unbounded."""
         import subprocess
         import sys
         import tempfile
@@ -479,9 +458,8 @@ class TestAsyncioTeardown:
 
 class TestSlotAccounting:
     def test_a_refused_invocation_spawn_gives_the_slot_back(self, monkeypatch):
-        """The slot is released by a link on the invoking greenlet, so a spawn
-        the hub refuses left nothing to release it: with max_concurrency=1 the
-        one slot stayed taken and every later call waited out its deadline."""
+        """The slot is released by a link on the invoking greenlet: a spawn the hub
+        refuses must still release it (max_concurrency=1)."""
         import gevent.pool
 
         from .helpers import adder_factory
@@ -515,10 +493,8 @@ class TestRawlinkRefused:
     def test_a_refused_link_kills_the_invocation_it_would_release(
         self, monkeypatch, tmp_path
     ):
-        """The spawn took, so _invoke was scheduled: releasing the slot and
-        answering with an error left the call RUNNING — its side effects landed
-        behind a reply that said they had not, and a second call could run
-        beside it through max_concurrency=1."""
+        """The spawn took, so _invoke was scheduled: answering with an error must
+        not leave the call running behind it or its slot reusable."""
         import functools
 
         import gevent
@@ -568,10 +544,8 @@ class TestRawlinkRefused:
             assert reply[1] == OK and SmartPickle.loads(reply[2]) == "pong"
 
     def test_a_refused_kill_still_gives_the_slot_back(self, monkeypatch, tmp_path):
-        """The kill can itself refuse under the same pressure that broke the
-        link. Skipping the release then wedged max_concurrency=1 for the life
-        of the worker — the call runs anyway (the kill failed), but the slot
-        must come back."""
+        """The kill can itself refuse under the same pressure: the slot must still
+        come back even though the call runs anyway."""
         import functools
 
         import gevent
@@ -633,9 +607,8 @@ class TestAdmissionRefused:
     def test_a_refused_handler_spawn_answers_instead_of_ending_the_worker(
         self, monkeypatch
     ):
-        """handlers.spawn(handle, ...) in the request loop had no guard: a
-        spawn the hub refuses unwound the worker and closed its transport —
-        under serve() a host every attached process shares."""
+        """handlers.spawn in the request loop is guarded: a spawn the hub refuses
+        must not unwind the worker and close its shared transport."""
         import gevent.pool
 
         from .helpers import adder_factory
@@ -667,9 +640,8 @@ class TestAdmissionRefused:
     def test_a_refused_task_answers_instead_of_ending_the_asyncio_worker(
         self, monkeypatch
     ):
-        """asyncio.create_task in the request loop had the same gap: an
-        installed task factory refusing a handler unwound asyncio.run and the
-        worker with it."""
+        """The same for asyncio.create_task: a task factory refusing a handler must
+        not unwind the worker."""
         import asyncio
 
         import gevent

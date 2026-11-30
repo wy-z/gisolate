@@ -74,10 +74,9 @@ class TestProcessProxyCreate:
                 proxy.raise_timeout()
 
     def test_client_cancelled_error_still_replies(self):
-        """A CancelledError leaked by client code is a BaseException, so it
-        escapes the asyncio worker's `except Exception` and would kill the
-        handler task with no reply, stranding the caller until its own grace
-        period. Cancellation of the handler task itself must still propagate."""
+        """A CancelledError leaked by client code (a BaseException) must come back as
+        an error reply, not strand the caller; cancellation of the handler task
+        itself still propagates."""
         with ProcessProxy.create(cancel_leaker_factory, timeout=10) as proxy:
             with pytest.raises(Exception, match="CancelledError") as excinfo:
                 proxy.with_timeout(3).leak_cancelled()
@@ -86,9 +85,8 @@ class TestProcessProxyCreate:
             assert proxy.add(1, 2) == 3  # worker still serving
 
     def test_unprintable_client_error_still_replies(self):
-        """Formatting the error reply must not itself raise: an exception whose
-        __str__ blows up would kill the handler task before send(), stranding
-        the caller until its own grace period."""
+        """Formatting the error reply must not itself raise (an exception whose
+        __str__ blows up)."""
         with ProcessProxy.create(unprintable_factory, timeout=10) as proxy:
             with pytest.raises(Exception) as excinfo:
                 proxy.with_timeout(3).boom()
@@ -96,9 +94,9 @@ class TestProcessProxyCreate:
             assert proxy.add(1, 2) == 3  # worker still serving
 
     def test_a_cancelled_build_becomes_the_client(self):
-        """Same rule one step earlier: a synchronous factory runs where
-        cancellation does not reach, so its client is the one the next call
-        wants — not an orphan to close and build again per retry."""
+        """Same rule one step earlier: a synchronous factory runs where cancellation
+        does not reach, so its client is the next call's, not an orphan rebuilt per
+        retry."""
         with ProcessProxy.create(slow_build_factory, timeout=10) as proxy:
             wait_bound(proxy)  # else the 0.3s is spent on child startup
             with pytest.raises(TimeoutError):
@@ -108,9 +106,8 @@ class TestProcessProxyCreate:
             assert proxy.close_count() == 0
 
     def test_a_build_landing_during_shutdown_is_still_closed(self, tmp_path):
-        """The drain fixes its task set when it starts, and finishing tasks
-        make more: a shielded build completing inside the wait schedules the
-        dispose of its orphan, which the loop shutdown then cancelled."""
+        """The drain fixes its task set when it starts: a shielded build finishing
+        inside the wait schedules a dispose that must still run."""
         import functools
 
         marker = tmp_path / "closed.txt"
@@ -125,10 +122,9 @@ class TestProcessProxyCreate:
         assert marker.exists() and marker.read_text().count("closed") == 1
 
     def test_a_build_outlasting_the_drain_is_still_closed(self, tmp_path):
-        """Past the six-second drain the teardown has to join the build itself:
-        off_loop's executor thread does not stop when asyncio.run cancels the
-        await, so the client it goes on to return would be left with nobody to
-        close it."""
+        """Past the six-second drain the teardown joins the build itself: off_loop's
+        executor thread outlives asyncio.run's cancellation, and its client needs a
+        closer."""
         import functools
 
         marker = tmp_path / "closed.txt"
@@ -143,10 +139,8 @@ class TestProcessProxyCreate:
         assert marker.exists() and marker.read_text().count("closed") == 1
 
     def test_a_factory_that_exits_does_not_take_the_worker_with_it(self):
-        """SystemExit raised inside a task is re-raised into the event loop by
-        Task.__step and unwinds asyncio.run. The build is a task of its own, so
-        a client library calling sys.exit over its own bad configuration ended
-        the worker — and under serve(), every attached client's service."""
+        """SystemExit inside a task is re-raised into the event loop: a client's
+        sys.exit during build must not end the worker."""
         with ProcessProxy.create(exit_once_factory, timeout=10) as proxy:
             with pytest.raises(Exception) as excinfo:
                 proxy.add(1, 2)
@@ -159,11 +153,9 @@ class TestProcessProxyCreate:
                 proxy._secret
 
     def test_a_cancelled_connect_keeps_the_client_it_built(self):
-        """The worker owns initialisation, not whichever call arrived first: a
-        caller losing interest does not make the client invalid, and connect()
-        cannot be stopped anyway — off_loop runs it where cancellation does not
-        reach. So the build finishes and becomes the client every later call
-        gets, instead of being closed and started again."""
+        """The worker owns initialisation: a caller losing interest does not
+        invalidate the client, and connect() cannot be stopped anyway, so the build
+        finishes and serves every later call."""
         with ProcessProxy.create(slow_connect_factory, timeout=10) as proxy:
             wait_bound(proxy)  # else the 0.3s is spent on child startup
             with pytest.raises(TimeoutError):
@@ -198,11 +190,8 @@ class TestProcessProxyRestart:
             proxy.add(1, 2)
 
     def test_reaped_child_detected_and_restarted(self):
-        """A gevent parent's libev loop steals child reaps via its SIGCHLD
-        handler; multiprocessing's ``waitpid`` then fails with ECHILD and
-        ``is_alive()`` answers True forever. The proxy must see through the
-        lie (q-trade #435: a segfaulted child passed every liveness check
-        for four hours)."""
+        """A gevent parent's libev loop steals child reaps, so ``is_alive()`` answers
+        True forever; the proxy must see through it via the sentinel."""
         with ProcessProxy.create(adder_factory, timeout=10) as proxy:
             assert proxy.echo("warm") == "warm"
             process = proxy._process
@@ -237,9 +226,8 @@ class TestProcessProxyRestart:
             assert time.monotonic() - start < proxy.timeout  # no rpc-timeout burn
 
     def test_teardown_racing_registration_fails_fast(self):
-        """_stop can land between the liveness check and request registration
-        (_is_alive polls the sentinel, which yields). The request is then
-        pending with no socket: it must raise, not sit out the rpc timeout."""
+        """_stop landing between the liveness check and request registration leaves
+        the request pending with no socket: it must raise, not sit out the timeout."""
         with ProcessProxy.create(adder_factory, timeout=5) as proxy:
             assert proxy.add(1, 2) == 3
             alive, fired = proxy._is_alive, []
@@ -318,11 +306,9 @@ class TestMaxConcurrency:
             assert peak > 2
 
     def test_asyncio_saturated_pool_keeps_consuming_requests(self):
-        """A client that swallows the cancellation its deadline raises keeps
-        the only slot for good — unbeatable, as in the gevent worker. What must
-        not happen is the queued call going unanswered: its slot was acquired
-        outside any deadline, so its handler waited there indefinitely and sent
-        no reply at all. See TestGeventWorkerDeadlineIsolation for the twin."""
+        """A client that swallows the cancellation its deadline raises keeps the
+        only slot for good; the queued call must still be answered (see
+        TestGeventWorkerDeadlineIsolation for the twin)."""
         with ProcessProxy.create(
             cancel_swallower_factory, timeout=5, max_concurrency=1
         ) as proxy:
@@ -382,9 +368,8 @@ class TestGeventWorkerDeadlineIsolation:
                 proxy.shutdown(timeout=0.2)
 
     def test_slot_stays_held_until_killed_call_unwinds(self):
-        """A timed-out call's slot must not be reusable while its GreenletExit
-        unwind (e.g. a yielding finally) is still running — max_concurrency
-        would silently be violated."""
+        """A timed-out call's slot is not reusable while its GreenletExit unwind
+        (e.g. a yielding finally) still runs, or max_concurrency is violated."""
         with _swallower_proxy() as proxy:
             assert proxy.add(0, 0) == 0  # warmup
             with pytest.raises(TimeoutError):
@@ -395,9 +380,8 @@ class TestGeventWorkerDeadlineIsolation:
             assert proxy.get_peak() == 1
 
     def test_client_base_exception_still_replies(self):
-        """A BaseException from client code (gevent.Timeout is one) must come
-        back as an error; killing the invoke greenlet with no reply would
-        strand the caller until its own grace period."""
+        """A BaseException from client code (gevent.Timeout is one) comes back as an
+        error reply."""
         with _swallower_proxy() as proxy:
             with pytest.raises(Exception, match="Timeout") as excinfo:
                 proxy.with_timeout(3).escaping_base_exception()
@@ -405,8 +389,7 @@ class TestGeventWorkerDeadlineIsolation:
             assert "timed out after" not in str(excinfo.value)
 
     def test_unprintable_client_error_still_replies(self):
-        """Same hazard on the gevent side: a raising __str__ must not escape
-        the invoke greenlet and turn the client's error into a bogus one."""
+        """A raising __str__ must not escape the invoke greenlet."""
         with ProcessProxy.create(
             unprintable_factory, timeout=5, patch_kwargs={"thread": False, "os": False}
         ) as proxy:
@@ -438,9 +421,8 @@ class TestPerCallTimeout:
             assert proxy.echo_timeout(timeout=42) == 42
 
     def test_outer_gevent_timeout_not_relabeled(self):
-        """A caller's enclosing gevent.Timeout firing while the call waits
-        must surface as that caller's Timeout (their cancellation), not be
-        rewritten into this call's TimeoutError."""
+        """A caller's enclosing gevent.Timeout surfaces as that Timeout, not as this
+        call's TimeoutError."""
         with ProcessProxy.create(adder_factory, timeout=10) as proxy:
             timer = gevent.Timeout.start_new(0.3)
             try:
@@ -451,11 +433,9 @@ class TestPerCallTimeout:
                 timer.close()
 
     def test_outer_timeout_during_stop_not_swallowed(self):
-        """A caller's enclosing gevent.Timeout firing while _stop waits on
-        the reader must propagate as their cancellation — gevent's kill never
-        raises its own timeout, so suppressing Timeout there could only ever
-        swallow the caller's deadline. _stop's teardown must still complete:
-        the child is reaped, not orphaned."""
+        """A caller's enclosing gevent.Timeout firing while _stop waits on the
+        reader propagates as their cancellation; the teardown still completes (the
+        child is reaped)."""
         proxy = ProcessProxy.create(adder_factory, timeout=10)
         proc = proxy._process
         try:
@@ -469,9 +449,8 @@ class TestPerCallTimeout:
                 assert excinfo.value is timer
             finally:
                 timer.close()
-            # The interrupt fired mid-teardown, after state was detached;
-            # _stop's finally must still reap the child rather than leak it
-            # with no handle left to reach it.
+            # Fired mid-teardown, after state was detached: _stop's finally must
+            # still reap the child.
             assert _proc_exited(proc)
         finally:
             if not _proc_exited(proc):
@@ -479,20 +458,16 @@ class TestPerCallTimeout:
                 proc.join(timeout=1)
 
     def test_outer_timeout_during_cleanup_fails_pending(self):
-        """The finally's own teardown is interruptible too: _cleanup_process's
-        process.join()s are gevent switch points. A caller's enclosing
-        gevent.Timeout firing *inside* teardown (not just the try-block waits
-        the sibling test covers) must not skip failing pending waiters — they
-        would hang forever. Teardown runs on a detached greenlet that finishes
-        regardless of our interrupted join."""
+        """A caller's enclosing gevent.Timeout firing inside the finally's teardown
+        (_cleanup_process's joins are switch points) must not skip failing pending
+        waiters: teardown runs on a detached greenlet that finishes regardless."""
         proxy = ProcessProxy.create(adder_factory, timeout=10)
         proc = proxy._process
         waiter = gevent.event.AsyncResult()
         try:
             assert proxy.add(1, 1) == 2
-            # A pending waiter teardown must fail. Wedge a finally-stage step
-            # so the caller's timer fires inside teardown, before the
-            # pending-fail loop that runs after _cleanup_process.
+            # Wedge a finally-stage step so the timer fires inside teardown,
+            # before the pending-fail loop.
             proxy._pending[999] = waiter
             orig_cleanup = proxy._cleanup_process
 
@@ -508,9 +483,8 @@ class TestPerCallTimeout:
                 assert excinfo.value is timer
             finally:
                 timer.close()
-            # shutdown() raised mid-teardown, but the detached greenlet keeps
-            # going: the pending waiter is failed rather than left hanging, and
-            # the child is still reaped.
+            # The detached greenlet keeps going: the waiter is failed and the
+            # child reaped.
             for _ in range(60):
                 if waiter.ready():
                     break
@@ -565,9 +539,8 @@ class TestCrossThreadCalls:
         assert sorted(results) == [2 * i for i in range(8)]
 
     def test_send_fails_fast_when_hub_unresponsive(self, monkeypatch):
-        """A wedged main hub (marshaled callbacks never run) must make a
-        non-owner send time out and raise TimeoutError instead of blocking
-        forever — and must NOT trigger a (futile) child restart."""
+        """A wedged main hub must make a non-owner send time out and raise
+        TimeoutError, without triggering a (futile) child restart."""
         Thread = gevent.monkey.get_original("threading", "Thread")
         with ProcessProxy.create(adder_factory, timeout=0.5) as proxy:
             # Simulate a wedged hub: scheduled callbacks are dropped.
@@ -593,10 +566,8 @@ class TestCrossThreadCalls:
         assert restarts == []
 
     def test_a_restart_from_a_native_thread_keeps_the_owner(self):
-        """Under patch_all the marshal guard does not fire for a raw OS thread,
-        so _start runs inline there. Re-recording the owner made that thread the
-        owner, and every later call from it then sent on the socket directly —
-        against the reader greenlet on the main hub that owns it."""
+        """Under patch_all the marshal guard does not fire for a raw OS thread, so
+        _start runs inline there; it must not re-record that thread as the owner."""
         Thread = gevent.monkey.get_original("threading", "Thread")
         with ProcessProxy.create(adder_factory, timeout=10) as proxy:
             assert proxy.add(1, 1) == 2
@@ -623,10 +594,8 @@ class TestCrossThreadCalls:
             assert proxy.add(2, 3) == 5
 
     def test_lifecycle_from_a_native_thread_marshals(self, monkeypatch):
-        """Under patch_all, gevent reports a raw OS thread's hub as the default
-        one, so a hub-based guard could not tell it from the owner — and _start,
-        restart_process and shutdown all ran inline on it, spawning greenlets
-        and sending on the socket the main hub's reader owns."""
+        """Under patch_all gevent reports a raw OS thread's hub as the default one,
+        so _start, restart_process and shutdown must not run inline on it."""
         Thread = gevent.monkey.get_original("threading", "Thread")
         with ProcessProxy.create(adder_factory, timeout=10) as proxy:
             assert proxy.add(1, 1) == 2
@@ -657,11 +626,7 @@ class TestCrossThreadCalls:
             assert len(marshalled) == 2, marshalled
 
     def test_the_wait_spends_what_the_marshal_left(self):
-        """The send marshal and the reply wait spend ONE budget. The wait used
-        to start its own full clock after the marshal returned, so a call whose
-        marshal took most of its timeout then waited that long again — twice
-        the deadline the caller asked for, against a worker that had already
-        given up on it."""
+        """The send marshal and the reply wait spend ONE budget, not two."""
         import tempfile
         import uuid
 
@@ -701,8 +666,7 @@ class TestCrossThreadCalls:
 
     def test_remote_timeout_error_not_masked_cross_thread(self):
         """Non-owner path (hub.AsyncResult): a remote TimeoutError must not be
-        rewritten as a local wait-timeout — the two share a type here, unlike
-        the owner path where wait-timeouts are gevent.Timeout."""
+        rewritten as a local wait-timeout (same type here)."""
         Thread = gevent.monkey.get_original("threading", "Thread")
         with ProcessProxy.create(
             adder_factory,
@@ -726,9 +690,8 @@ class TestCrossThreadCalls:
         assert "quota exceeded" in str(err)
 
     def test_raw_send_drops_stale_request(self):
-        """The _raw_send guard: a late marshaled send must no-op once the
-        request is gone (timed out / socket restarted), so a stale frame is
-        never delivered to a replacement socket."""
+        """A late marshaled send no-ops once the request is gone, so a stale frame
+        never reaches a replacement socket."""
         proxy = ProcessProxy.create(adder_factory, timeout=10)
         proxy.shutdown()  # tears down the live process: _transport=None, _pending cleared
         stub = MagicMock()
@@ -746,10 +709,8 @@ class TestCrossThreadCalls:
 
 class TestSendFailureIsolation:
     def test_an_unserializable_argument_spares_the_worker(self):
-        """A payload that cannot even be built never reached the socket, so it
-        says nothing about the child's health. Treated as a send failure, one
-        caller's bad argument restarted a healthy worker — losing the client's
-        in-memory state — and _stop() failed every unrelated call in flight."""
+        """A payload that cannot be built never reached the socket and says nothing
+        about the child's health: no restart, no lost client state."""
         with ProcessProxy.create(stateful_factory, timeout=10) as proxy:
             proxy.remember("alpha")
             pid_before = proxy.pid()
@@ -764,11 +725,9 @@ class TestSendFailureIsolation:
 
 class TestStolenReapCleanup:
     def test_a_stolen_reap_does_not_retain_the_child(self):
-        """join() drops a process from multiprocessing's _children only when
-        wait() returns a status, and after libev steals the reap waitpid fails
-        with ECHILD for ever. Measured over three killed children: each left its
-        Process in that set and leaked two descriptors — and multiprocessing's
-        own atexit hook then terminates a pid that may have been recycled."""
+        """After libev steals the reap, join() must still drop the Process from
+        multiprocessing's _children (no leaked descriptors, no atexit terminate of a
+        recycled pid)."""
         import multiprocessing.process as mpp
 
         def open_fds():
@@ -790,9 +749,8 @@ class TestStolenReapCleanup:
 
 class TestReapBeforeForget:
     def test_an_exited_child_is_reaped_before_it_is_forgotten(self):
-        """The sentinel says the child is gone, and "gone" is not "reaped":
-        with nobody having called waitpid it is a zombie, and dropping the
-        Process leaves it one until this process exits."""
+        """A dead child with nobody having called waitpid is a zombie: dropping the
+        Process must reap it."""
         from gisolate import proxy as proxy_mod
 
         proxy = ProcessProxy.create(adder_factory, timeout=5)
@@ -816,10 +774,8 @@ class TestReapBeforeForget:
 
 class TestLiveChildIsNotForgotten:
     def test_a_running_child_keeps_its_tracking(self, monkeypatch):
-        """`returncode is None` says both "somebody else reaped it" and "it is
-        still running". A child that outlived even the SIGKILL grace would
-        otherwise have its descriptors closed and its tracking dropped while
-        alive, with nothing left to reap it."""
+        """`returncode is None` also means "still running": a child that outlived
+        the SIGKILL grace must keep its descriptors and tracking."""
         import multiprocessing.process as mpp
 
         from gisolate import proxy as proxy_mod
@@ -835,10 +791,8 @@ class TestLiveChildIsNotForgotten:
 
 class TestRevivalMarshal:
     def test_a_revival_from_a_spawned_greenlet_terminates(self, monkeypatch):
-        """current_thread is per GREENLET, so the greenlet a marshal spawns
-        tests again, decides it is foreign, and marshals itself forever —
-        measured at 21 hops and still climbing. The marshal target has to be the
-        body, the same split _start already uses."""
+        """current_thread is per GREENLET, so the marshal target must be the body
+        (as _start does), not a method that re-tests and re-marshals forever."""
         with ProcessProxy.create(adder_factory, timeout=5) as proxy:
             assert proxy.add(1, 1) == 2
             pid = proxy._process.pid
@@ -865,10 +819,9 @@ class TestRevivalMarshal:
 
 class TestRevivalCoalescing:
     def test_a_late_reviver_leaves_the_new_generation_alone(self):
-        """Two callers that saw the same dead transport both reach the restart.
-        The second would tear down the generation the first just built — and an
-        attached proxy skips the cooldown that covers this for an owner, on
-        purpose, because rebuilding a socket strands nobody."""
+        """Two callers that saw the same dead transport both reach the restart: the
+        second must not tear down the generation the first just built (an attached
+        proxy has no cooldown)."""
         with ProcessProxy.create(adder_factory, timeout=10) as proxy:
             assert proxy.add(1, 1) == 2
             stale = proxy._transport
@@ -885,9 +838,8 @@ class TestRevivalCoalescing:
 
 class TestRemoteErrorsAreAnswers:
     def test_a_remote_process_error_does_not_count_as_a_transport_failure(self):
-        """A ProcessError the WORKER raised — a nested proxy's — is this call's
-        answer, not evidence about our transport. Counted as one, six honest
-        ones in a row restarted a perfectly healthy worker."""
+        """A ProcessError the WORKER raised (a nested proxy's) is this call's answer,
+        not evidence against our transport: it does not count toward restart."""
         with ProcessProxy.create(nested_process_error_factory, timeout=10) as proxy:
             pid_before = proxy.pid()
             for _ in range(proxy.auto_restart_threshold + 2):
@@ -898,9 +850,8 @@ class TestRemoteErrorsAreAnswers:
 
 class TestRestartStormIsolation:
     def test_a_restarts_own_failures_do_not_restart_it_again(self):
-        """A restart fails every pending call at once. Counting those crossed
-        auto_restart_threshold, so the callers of the healthy new generation
-        restarted IT — and an attached proxy has no cooldown to throttle that."""
+        """A restart fails every pending call at once: those failures must not count
+        toward auto_restart_threshold for the new generation."""
         with ProcessProxy.create(adder_factory, timeout=10) as proxy:
             assert proxy.add(1, 1) == 2
             restarts = []
@@ -925,10 +876,8 @@ class TestRestartStormIsolation:
 
 class TestBackpressureIsolation:
     def test_a_full_send_queue_spares_the_worker(self):
-        """A DEALER whose peer is slow — or an attached host that is restarting
-        — fills its outgoing queue and NOBLOCK raises. Reported as a transport
-        failure it took the restart path, which fails every OTHER pending call
-        and, for an owned worker, throws away its client's state."""
+        """A full DEALER queue (NOBLOCK raising) is backpressure, not a transport
+        failure: no restart, no loss of client state."""
         import zmq
 
         with ProcessProxy.create(stateful_factory, timeout=10) as proxy:
@@ -952,9 +901,8 @@ class TestBackpressureIsolation:
 
 class TestStartInProgress:
     def test_a_failed_start_can_be_retried(self, monkeypatch):
-        """The in-progress flag is what keeps two greenlets from each spawning
-        a child. Setting it before the fallible work meant a failure there left
-        it set for good, and every later start returned at the guard."""
+        """The in-progress flag is set only once the fallible work is under way, so a
+        failure cannot leave every later start returning at the guard."""
         import zmq.green
 
         with ProcessProxy.create(adder_factory, timeout=10) as proxy:
@@ -973,8 +921,8 @@ class TestStartInProgress:
 
 
 def _record_socket_paths(monkeypatch):
-    """The socket path of every child a start launches, in order. A failed
-    start publishes nothing, so its address is not on the proxy to read back."""
+    """The socket path of every child a start launches, in order (a failed start
+    publishes nothing to read back)."""
     paths = []
     real_private = _internal.IpcLease.private
 
@@ -989,10 +937,8 @@ def _record_socket_paths(monkeypatch):
 
 class TestFailedStartCleansUp:
     def test_a_failure_after_spawn_leaves_no_socket_file(self, monkeypatch):
-        """The child binds the address, and a start that fails after spawning it
-        publishes nothing — so _stop has no address to unlink later and the
-        failure path is the only thing that can. Left behind, the file sits in
-        the per-uid ipc dir for good."""
+        """A start that fails after spawning the child publishes nothing, so the
+        failure path must unlink the socket file itself."""
         from gisolate import proxy as proxy_mod
 
         with ProcessProxy.create(adder_factory, timeout=10) as proxy:
@@ -1002,8 +948,7 @@ class TestFailedStartCleansUp:
             bound = []
 
             def fail_once_bound(*_args, **_kwargs):
-                # Fail only after the child is really listening: terminating it
-                # mid-boot leaves no file, and the test would prove nothing.
+                # Fail only once the child listens: a mid-boot terminate leaves no file.
                 deadline = time.monotonic() + 10
                 while not os.path.exists(paths[0]) and time.monotonic() < deadline:
                     gevent.sleep(0.05)
@@ -1020,10 +965,9 @@ class TestFailedStartCleansUp:
             assert proxy.add(2, 3) == 5  # and the proxy still recovers
 
     def test_an_interrupted_failed_start_still_reaps_the_child(self, monkeypatch):
-        """That cleanup is interruptible: _cleanup_process's join()s are gevent
-        switch points, and nothing was published for a later _stop to find — so
-        a caller's enclosing timeout landing inside it strands a live child and
-        its socket file with no handle left to reach either."""
+        """That cleanup is interruptible (joins are switch points) and nothing was
+        published for _stop to find: an enclosing timeout must not strand the child
+        or its socket file."""
         from gisolate import proxy as proxy_mod
 
         with ProcessProxy.create(adder_factory, timeout=10) as proxy:
@@ -1060,10 +1004,8 @@ class TestFailedStartCleansUp:
             monkeypatch.undo()
 
             assert bound == [True], "child never bound its socket"
-            # The detached cleanup unlinks the file a hub turn after the child
-            # is seen dead, so wait for both: checking the file the instant the
-            # sentinel turned readable raced it (measured on Linux, where this
-            # greenlet won).
+            # The detached cleanup unlinks the file a hub turn after the child is
+            # seen dead, so wait for both.
             for _ in range(60):
                 if (
                     children
@@ -1078,12 +1020,9 @@ class TestFailedStartCleansUp:
 
 class TestFinalizer:
     def test_it_removes_the_socket_file_too(self):
-        """__del__ closed the transport and terminated the child but released no
-        lease, so the paths that reach it — a start that failed after
-        publishing, a proxy outliving its dead reader — left the socket file in
-        the ipc directory. Called directly, because a proxy whose reader is
-        still running is reachable from the hub and never collected at all (see
-        README, Known limits)."""
+        """__del__ must release the lease too, or paths that reach it leave the
+        socket file behind. Called directly: a proxy with a running reader is
+        reachable from the hub and never collected (see README, Known limits)."""
         proxy = ProcessProxy.create(adder_factory, timeout=10)
         assert proxy.add(1, 1) == 2
         path = proxy._lease._path
@@ -1094,11 +1033,8 @@ class TestFinalizer:
         proxy._process.join(timeout=5)
 
     def test_a_teardown_step_that_raises_still_releases_everything(self):
-        """The detached teardown does the work in one straight line: the child,
-        then the lease, then the waiters. Anything raising in the middle took
-        the rest with it — and it runs on its own greenlet, so join() does not
-        even report it. Pending callers then waited out their full timeout for
-        a worker that was already gone."""
+        """The detached teardown runs child, lease, waiters in a straight line: a
+        failure in the middle must not skip the rest (join() would not report it)."""
         proxy = ProcessProxy.create(adder_factory, timeout=10)
         assert proxy.add(1, 1) == 2
         path = proxy._lease._path
@@ -1117,17 +1053,14 @@ class TestFinalizer:
 
 class TestStaleReader:
     def test_a_reader_outliving_its_stop_leaves_the_next_one_alone(self):
-        """_stop's kill is bounded, so a reader unwinding through slow client
-        code can outlive it. Reading the proxy's fields afterwards, it drained
-        the socket a later _start had published — alongside that generation's
-        own reader — and then stopped the child underneath it."""
+        """_stop's kill is bounded, so a stale reader can outlive it: it must not
+        re-read the proxy and drain the socket a later _start published."""
         with ProcessProxy.create(adder_factory, timeout=10) as proxy:
             assert proxy.add(1, 1) == 2
             stale = proxy._reader
             stale.kill = lambda *_args, **_kwargs: None  # the kill that misses
-            # And wedge it there, so it wakes only once the restart below has
-            # published a replacement — the interleaving a bounded kill leaves
-            # open, and the only one in which the stale reader does harm.
+            # Wedge it so it wakes only after the restart published a replacement,
+            # the one interleaving where the stale reader does harm.
             assert proxy._transport is not None
             proxy._transport.sock.poll = lambda *_a, **_k: gevent.sleep(2.0)
             gevent.sleep(0.1)  # let it finish the poll it is in and enter that one
@@ -1146,11 +1079,9 @@ class TestReaderIsolation:
     it when a REPLY cannot be deserialized decides what happens to all of them."""
 
     def test_a_kill_landing_in_deserialization_is_not_answered(self, monkeypatch):
-        """_stop kills the reader and waits on it. Unpickling is a switch point
-        whenever it imports a class this process has not seen, so the kill can
-        land inside it; answering it as a bad response and carrying on leaves a
-        reader that outlives the stop — and drains the socket the next start
-        publishes."""
+        """_stop kills the reader and waits on it; unpickling can switch, so the
+        kill may land inside it: answering that as a bad response would leave a
+        reader that outlives the stop."""
         with ProcessProxy.create(adder_factory, timeout=10) as proxy:
             assert proxy.add(1, 1) == 2
             reader = proxy._reader
@@ -1167,9 +1098,8 @@ class TestReaderIsolation:
     def test_an_unprintable_deserialization_error_spares_the_reader(
         self, monkeypatch
     ):
-        """The failure is raised by client code — a __setstate__, a reduce
-        callable — so formatting it can raise too. Interpolating it into the
-        error message let that escape the reader and stop a healthy worker."""
+        """The failure is raised by client code, so formatting it can raise too: it
+        must not escape the reader."""
         with ProcessProxy.create(adder_factory, timeout=10) as proxy:
             assert proxy.add(1, 1) == 2
             reader, pid_before = proxy._reader, proxy.pid()
@@ -1190,9 +1120,8 @@ class TestReaderIsolation:
             assert proxy.pid() == pid_before, "a healthy worker was replaced"
 
     def test_a_failure_whose_traceback_exits_spares_the_reader(self, monkeypatch):
-        """A reply that deserializes cleanly is not the end of the client's
-        code: the reader then reads __remote_traceback__ to log it, outside
-        every guard that had just made the deserialize safe."""
+        """A cleanly deserialized reply is not the end of client code: reading
+        __remote_traceback__ for logging must not kill the reader."""
         with ProcessProxy.create(adder_factory, timeout=10) as proxy:
             assert proxy.add(1, 1) == 2
             reader = proxy._reader
@@ -1225,8 +1154,8 @@ class TestAsyncioWorkerUserCode:
     every attached process."""
 
     def test_a_blocking_connect_does_not_wedge_the_worker(self):
-        """A synchronous connect() run on the loop thread stops the deadline
-        that was meant to bound it — and every other client with it."""
+        """A synchronous connect() on the loop thread must not defeat the deadline
+        meant to bound it."""
         with ProcessProxy.create(blocking_connect_factory, timeout=10) as proxy:
             wait_bound(proxy)
             start = time.monotonic()
@@ -1235,8 +1164,8 @@ class TestAsyncioWorkerUserCode:
             assert time.monotonic() - start < 2.0  # the deadline fired, not connect
 
     def test_a_sync_method_returning_a_coroutine_is_awaited(self):
-        """iscoroutinefunction is false for a sync wrapper around an async def,
-        so its coroutine went to the serializer instead of being awaited."""
+        """iscoroutinefunction is false for a sync wrapper around an async def: its
+        coroutine must still be awaited, not serialized."""
         with ProcessProxy.create(sync_wrapped_async_factory, timeout=10) as proxy:
             assert proxy.add(2, 3) == 5
 
@@ -1245,11 +1174,9 @@ class TestReaderSpawnRefused:
     def test_a_start_whose_reader_cannot_spawn_leaves_nothing_behind(
         self, monkeypatch
     ):
-        """By the spawn, the child and the transport ARE published — that is
-        what the reader reads. A spawn that refuses left __init__ raising with a
-        live child, a live transport and a socket file, and no proxy for the
-        caller to clean any of it up with. The asyncio starts in this package
-        roll that back; the gevent ones did not."""
+        """A spawn that refuses must roll back the published child, transport and
+        socket file before __init__ raises (the asyncio starts do, the gevent ones
+        must too)."""
         paths = _record_socket_paths(monkeypatch)
         real_spawn = gevent.spawn
 
@@ -1264,10 +1191,8 @@ class TestReaderSpawnRefused:
             ProcessProxy.create(adder_factory, timeout=10)
         monkeypatch.undo()
 
-        # Read at once, not after a collection: __del__ terminates the child
-        # without joining it, and only if something drops the traceback holding
-        # the failed __init__'s frame. The rollback is what makes the child gone
-        # by the time the caller sees the exception.
+        # Read at once, not after a collection: the rollback is what makes the
+        # child gone by the time the caller sees the exception.
         assert not set(multiprocessing.process._children) - children
         [path] = paths
         assert not os.path.exists(path)
@@ -1277,11 +1202,9 @@ class TestTeardownWithoutAGreenlet:
     def test_a_stop_whose_spawn_is_refused_still_releases_everything(
         self, monkeypatch
     ):
-        """The teardown runs detached so a caller's enclosing timeout cannot
-        interrupt it mid-reap. That greenlet is protection, not a requirement: a
-        spawn the hub refuses used to raise with the child, the transport and
-        the lease already taken off the proxy — reachable from nothing, and past
-        __del__'s help."""
+        """The teardown runs detached so an enclosing timeout cannot interrupt the
+        reap; a spawn the hub refuses must still not strand the child, transport
+        and lease."""
         proxy = ProcessProxy.create(adder_factory, timeout=10)
         assert proxy.add(1, 1) == 2
         path = proxy._lease._path
@@ -1301,10 +1224,9 @@ class TestTeardownWithoutAGreenlet:
 
 class TestErrorReplyResetsTheStreak:
     def test_a_valid_error_reply_is_transport_evidence(self):
-        """Error replies used to leave the failure streak standing: six queue
-        failures spread across weeks of honest ValueErrors still crossed the
-        threshold, and the restart cost a healthy worker its state. Any reply
-        that deserializes is proof the transport works, whatever it carries."""
+        """Any reply that deserializes proves the transport works, so error replies
+        reset the failure streak: spread-out honest ValueErrors must not restart a
+        healthy worker."""
         proxy = ProcessProxy.create(adder_factory, timeout=10)
         try:
             assert proxy.add(1, 1) == 2
@@ -1320,10 +1242,8 @@ class TestErrorReplyResetsTheStreak:
 
 class TestCleanupProcessTotality:
     def test_a_raising_terminate_still_escalates_and_forgets(self, monkeypatch):
-        """terminate() can raise — racing the child's own exit, or through a
-        custom mp_context — and everything after it was skipped: the SIGKILL
-        escalation, the reap, and the bookkeeping that keeps each restart from
-        leaking a Process and its descriptors."""
+        """terminate() can raise (racing the child's exit, a custom mp_context): the
+        SIGKILL escalation, reap and bookkeeping must still run."""
         import multiprocessing.process as mp_process
 
         proxy = ProcessProxy.create(adder_factory, timeout=10)
@@ -1348,10 +1268,8 @@ class TestCleanupProcessTotality:
     def test_a_custom_context_raising_runtime_error_still_escalates(
         self, monkeypatch
     ):
-        """OSError is what terminate() raises racing the child's own exit —
-        but a custom mp_context, which is supported, can raise anything, and
-        the guards only caught OSError: the escalation was skipped and
-        shutdown returned with the child still running."""
+        """A custom mp_context can make terminate() raise anything, not just OSError:
+        the escalation must still run."""
         import multiprocessing.process as mp_process
 
         proxy = ProcessProxy.create(adder_factory, timeout=10)
@@ -1376,10 +1294,8 @@ class TestDelReleasesThroughARaisingClose:
     def test_a_raising_transport_close_still_releases_the_lease(
         self, monkeypatch
     ):
-        """__del__ let a BaseException out of transport.close() — term() is a
-        switch point — and the interpreter swallowing it is what makes the
-        skip silent: the child's socket file stayed behind with the one
-        cleanup a dropped proxy ever gets already spent."""
+        """A BaseException out of transport.close() in __del__ (term() switches) must
+        not skip the child's socket file cleanup."""
         proxy = ProcessProxy.create(adder_factory, timeout=10)
         assert proxy.add(1, 1) == 2
         path = proxy._lease._path
@@ -1408,9 +1324,8 @@ class TestDelReleasesThroughARaisingClose:
 
 class TestTeardownOrdering:
     def test_a_raising_transport_close_still_reaps_the_child(self, monkeypatch):
-        """transport.close() can raise out of term()'s switch point, and the
-        child cleanup came sequentially after it: the finally released the
-        address while the child stayed detached, tracked but never reaped."""
+        """transport.close() raising out of term() must not skip the child cleanup:
+        the child would stay tracked but never reaped."""
         import multiprocessing.process as mp_process
 
         proxy = ProcessProxy.create(adder_factory, timeout=10)

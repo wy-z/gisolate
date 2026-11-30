@@ -81,9 +81,8 @@ class TestLoop:
         assert type(thread._loop._ssock).__module__ == "_socket"
 
     def test_without_a_native_socketpair_start_says_so(self, monkeypatch):
-        """Windows CPython has no _socket.socketpair (it emulates one over
-        TCP): the loop is POSIX-only, and says so at start rather than
-        failing somewhere inside asyncio."""
+        """Windows CPython has no _socket.socketpair: the loop is POSIX-only and
+        says so at start."""
         import _socket
 
         monkeypatch.delattr(_socket, "socketpair")
@@ -93,8 +92,8 @@ class TestLoop:
         assert t._state == "dead"
 
     def test_executor_is_refused(self, thread):
-        """A thread the loop spawns is a greenlet on the loop's own thread —
-        which cannot run while the raw selector blocks. Fail loudly instead."""
+        """A thread the loop spawns is a greenlet on the loop's own thread, which
+        cannot run while the raw selector blocks. Fail loudly instead."""
         with pytest.raises(RuntimeError, match="to_gevent"):
             thread.call(asyncio.to_thread(time.sleep, 0))
 
@@ -195,10 +194,8 @@ class TestCall:
 
     @pytest.mark.parametrize("failure", [Boom, asyncio.CancelledError, SystemExit])
     def test_a_task_the_loop_cannot_create_is_the_callers_error(self, failure, caplog):
-        """create_task can fail — a task factory that raises, say, and not
-        only with an Exception. The caller must hear it, not wait for a task
-        that never was; and the teardown, which makes tasks of its own, must
-        not trip over the same factory."""
+        """A failing create_task (task factory raising, even a BaseException) reaches
+        the caller, and the teardown, which makes tasks too, survives the same factory."""
 
         def broken_factory(loop, coro, **kwargs):
             raise failure("no tasks today")
@@ -244,9 +241,8 @@ class TestToGevent:
         assert kind == "Greenlet"
 
     def test_lands_on_the_calling_thread_not_the_starting_one(self, thread):
-        """The greenlet runs on the hub of whoever called in, not the hub
-        start() saw: a request served on another thread gets its work back
-        on that thread."""
+        """The greenlet runs on the hub of whoever called in, not the hub start()
+        saw."""
         seen = []
 
         def caller():
@@ -286,9 +282,8 @@ class TestToGevent:
             thread.call(thread.to_gevent(late))
 
     def test_a_system_exit_in_fn_does_not_take_the_loop_down(self, thread):
-        """gevent forwards a SystemExit escaping a greenlet to the main
-        greenlet — the operator's intent, kept. The loop must survive it:
-        asyncio would otherwise re-raise it out of run_forever."""
+        """A SystemExit escaping a greenlet (forwarded to the main greenlet by gevent)
+        must not take the loop down."""
 
         def quit():
             raise SystemExit(3)
@@ -307,10 +302,8 @@ class TestToGevent:
             thread.call(thread.to_gevent(die))
 
     def test_one_shot_caller_leaves_only_after_its_greenlet_is_killed(self, thread):
-        """A thread that calls once and exits takes its hub with it. The kill
-        of the greenlet it awaited must land BEFORE call() returns, while that
-        hub still spins — or the greenlet stays suspended and its finally
-        never runs."""
+        """A thread that calls once and exits takes its hub with it: the kill of the
+        greenlet it awaited must land BEFORE call() returns, while that hub spins."""
         killed = []
         seen = []
 
@@ -327,10 +320,9 @@ class TestToGevent:
     def test_one_shot_caller_interrupted_again_still_leaves_after_its_greenlet(
         self, thread
     ):
-        """An outer gevent.Timeout (or a kill) arriving while call() waits for
-        the cancellation to unwind must not cut that wait short either: the
-        greenlet's cleanup still needs this hub. What interrupted is raised
-        once the wait is over."""
+        """An outer gevent.Timeout (or kill) arriving while call() waits for the
+        cancellation to unwind must not cut that wait short; it is raised once the
+        wait is over."""
         killed = []
         seen = []
 
@@ -352,9 +344,8 @@ class TestToGevent:
             asyncio.run(thread.to_gevent(lambda: 1))
 
     def test_blocking_on_the_loops_own_thread_is_refused(self, thread):
-        """call() and stop() block their thread until the loop answers; from
-        the loop's own thread that is a deadlock — stop() would also have
-        closed the door before it. Refused at once, nothing changed."""
+        """call() and stop() from the loop's own thread would deadlock: refused at
+        once, nothing changed."""
 
         async def stop_from_inside():
             thread.stop()
@@ -369,9 +360,8 @@ class TestToGevent:
         assert thread.call(add(1, 1)) == 2
 
     def test_another_loops_thread_may_use_it(self):
-        """Only the loop's own thread is refused: from a thread running some
-        other asyncio loop, start(), call() and stop() merely stall that loop
-        meanwhile — its caller's business."""
+        """Only the loop's own thread is refused; another asyncio loop's thread merely
+        stalls meanwhile."""
 
         async def use_one():
             with AsyncioThread() as t:
@@ -386,8 +376,8 @@ class TestLifecycle:
             thread.start()
 
     def test_a_start_timeout_never_becomes_running(self):
-        """The thread is still coming up when start() gives up; when it does
-        arrive it must find the door closed, not set RUNNING behind our back."""
+        """If the thread arrives after start() gave up, it finds the door closed and
+        does not set RUNNING."""
         t = AsyncioThread(start_timeout=0)
         with pytest.raises(WaitTimeout):
             t.start()
@@ -402,10 +392,9 @@ class TestLifecycle:
     def test_a_start_that_gives_up_after_the_loop_arrived_still_stops(
         self, monkeypatch, leaving
     ):
-        """The loop can reach RUNNING with its word still in flight to the hub
-        when start() gives up — by its own timeout, an outer one, or a kill.
-        Closing the door is not enough then: the loop is up and nobody has
-        told it to stop."""
+        """The loop can reach RUNNING with its word still in flight when start()
+        gives up (own timeout, outer one, or a kill): the loop is up and must still
+        be told to stop."""
         from gisolate import asyncio_thread
 
         real_wait = asyncio_thread._wait
@@ -423,8 +412,8 @@ class TestLifecycle:
         assert t._state == "dead"
 
     def test_stop_during_start_fails_start_at_once(self, monkeypatch):
-        """stop() before the loop is up: the loop arrives, finds STOPPING and
-        leaves — and start() must hear that now, not sit out its timeout."""
+        """stop() before the loop is up: the loop finds STOPPING and leaves, and
+        start() hears that now instead of sitting out its timeout."""
         from gisolate import asyncio_thread
 
         native_sleep = gevent.monkey.get_original("time", "sleep")
@@ -462,9 +451,8 @@ class TestLifecycle:
         assert t._hub is None and t._loop is None
 
     def test_stop_during_a_killed_greenlets_cleanup_still_waits_for_it(self, thread):
-        """A one-shot caller timed out and its greenlet is in its (yielding)
-        cleanup when stop() arrives. The teardown's cancellation must not cut
-        that wait short: the caller would leave, and its hub with it."""
+        """A one-shot caller timed out and is in its yielding cleanup when stop()
+        arrives: the teardown must not cut that wait short."""
         killed = []
         seen = []
 
@@ -492,10 +480,8 @@ class TestLifecycle:
         assert t._hub is None and t._loop is None
 
     def test_dead_is_published_with_nothing_of_the_thread_left(self, monkeypatch):
-        """A stop() that finds DEAD returns at once, so by then the loop and
-        the starter's hub must be gone — checked from every hub wake the
-        teardown schedules, including the answer to a call the loop never
-        got to, the last of which answers the stop()."""
+        """A stop() that finds DEAD returns at once, so by then the loop and the
+        starter's hub must be gone, from every hub wake the teardown schedules."""
         from gisolate import asyncio_thread
 
         real = asyncio_thread._schedule_on_hub
@@ -615,10 +601,9 @@ class TestLifecycle:
     def test_a_cancellation_already_under_way_keeps_its_reason_through_stop(
         self, thread
     ):
-        """A task cancelled with its own reason before its first step, with
-        the teardown arriving before that step: the teardown must not cancel
-        it again — on a task not yet started, asyncio would replace the
-        reason with the teardown's."""
+        """A task cancelled with its own reason before its first step, with the
+        teardown arriving before that step, is not cancelled again (asyncio would
+        replace the reason)."""
 
         async def hog():
             time.sleep(0.3)  # the loop thread is unpatched: this blocks it
@@ -643,10 +628,9 @@ class TestLifecycle:
     def test_a_task_spawned_during_cleanup_is_finished_by_the_teardown_too(
         self, thread, monkeypatch
     ):
-        """A cancelled coroutine's cleanup may spawn a task of its own. The
-        teardown cannot stop at its first snapshot: that one must end
-        before the loop closes under it — even while another task holds
-        out against its cancellation for the whole grace."""
+        """A cancelled coroutine's cleanup may spawn a task of its own: the teardown
+        must not stop at its first snapshot, even while another task holds out
+        against cancellation for the whole grace."""
         from gisolate import asyncio_thread
 
         monkeypatch.setattr(asyncio_thread, "_UNWIND_GRACE", 0.5)
@@ -683,9 +667,9 @@ class TestLifecycle:
     def test_a_task_in_its_own_cancellations_cleanup_still_has_its_greenlet_killed(
         self, thread
     ):
-        """Cancelled with its own reason, a task may catch that and clean up
-        on gevent. The teardown must still cancel it — that is what kills
-        the cleanup's greenlet — even though it is already 'cancelling'."""
+        """Cancelled with its own reason, a task may catch that and clean up on
+        gevent; the teardown must still cancel it, which kills the cleanup's
+        greenlet."""
         killed = []
         tasks = []
 
@@ -704,9 +688,9 @@ class TestLifecycle:
         assert killed == [True]
 
     def test_a_cancelled_coroutines_async_cleanup_completes_through_stop(self, thread):
-        """Cancelled with its own reason, a coroutine may still be in an
-        async cleanup when stop() arrives. The teardown must not cancel it
-        again: the cleanup completes, and its answer is delivered."""
+        """Cancelled with its own reason, a coroutine may still be in an async
+        cleanup when stop() arrives: it is not cancelled again, and its answer is
+        delivered."""
         tasks = []
 
         async def cleanup_then_answer():
@@ -755,9 +739,8 @@ class TestLifecycle:
     def test_a_crossing_entered_during_the_teardown_is_ended_by_it(
         self, thread, monkeypatch
     ):
-        """A coroutine may answer the teardown's own cancellation by awaiting
-        to_gevent in its cleanup — a crossing that did not exist when the
-        teardown swept them. It is ended at once, not left to run out the
+        """A coroutine may answer the teardown's cancellation by awaiting to_gevent
+        in its cleanup: that crossing is ended at once, not left to run out the
         grace."""
         from gisolate import asyncio_thread
 
@@ -778,8 +761,7 @@ class TestLifecycle:
 
     def test_a_translated_teardown_cancellation_is_still_loop_stopped(self, thread):
         """A coroutine may catch the teardown's cancellation and raise a
-        CancelledError of its own words. The teardown cancelled it; the
-        answer is LoopStopped, not the words."""
+        CancelledError of its own: the answer is LoopStopped, not its words."""
 
         async def translate():
             try:
@@ -793,9 +775,8 @@ class TestLifecycle:
         assert isinstance(g.get(timeout=2), LoopStopped)
 
     def test_a_tasks_own_greenlet_exit_during_stop_is_its_own_answer(self, thread):
-        """Handling its own cancellation, a task may end by raising a
-        GreenletExit of its own while stop() runs. That is its answer — only
-        a GreenletExit from a kill the teardown issued is LoopStopped."""
+        """A task may end by raising its own GreenletExit while stop() runs: that is
+        its answer; only a GreenletExit from a teardown kill is LoopStopped."""
         tasks = []
 
         async def exits_itself():
@@ -815,9 +796,8 @@ class TestLifecycle:
         assert isinstance(got, gevent.GreenletExit) and got.args == ("mine",)
 
     def test_a_greenlets_own_exit_racing_the_teardown_is_its_own_answer(self, thread):
-        """fn may set the teardown going and then exit with a GreenletExit
-        of its own — a crossing the teardown may sweep before the link has
-        settled it. Only a kill the teardown issued is LoopStopped."""
+        """fn may set the teardown going and then exit with its own GreenletExit:
+        only a kill the teardown issued is LoopStopped."""
 
         def exit_after_stopping():
             gevent.spawn(thread.stop)

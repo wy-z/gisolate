@@ -65,10 +65,8 @@ class TestThreadLocalProxy:
 
 class TestConcurrentFirstAccess:
     def test_two_greenlets_on_one_thread_see_one_instance(self):
-        """The factory opens things, which under gevent is a switch point: both
-        greenlets passed the hasattr check, both built, and the second
-        overwrote the first — so calls on one thread ran against two different
-        clients."""
+        """The factory opens things (a switch point under gevent): two greenlets
+        passing the hasattr check must not build two clients on one thread."""
         import gevent
 
         built = []

@@ -52,10 +52,8 @@ class TestRunInSubprocess:
         assert run_in_subprocess(noop) is None
 
     def test_crashed_child_reported_when_is_alive_lies(self, monkeypatch):
-        """A gevent parent's libev loop can steal the reap; multiprocessing's
-        waitpid then gets ECHILD and is_alive() calls a dead child running
-        forever. Pinned True here: a crashed target used to burn the whole
-        timeout (1h default) and surface as TimeoutError."""
+        """A gevent parent's libev loop can steal the reap (ECHILD): a crashed
+        target must still be seen dead, not burn the whole timeout."""
         monkeypatch.setattr(
             multiprocessing.process.BaseProcess, "is_alive", lambda self: True
         )
@@ -65,9 +63,8 @@ class TestRunInSubprocess:
 
 class TestStartFailureCleanup:
     def test_a_failed_start_closes_both_pipe_ends(self, spawn_ctx):
-        """proc.start() raises on its own — an unpicklable target under spawn
-        is the usual way — and the cleanup below it never ran, so both ends
-        stayed open for as long as the caller kept the traceback."""
+        """A failing proc.start() (an unpicklable target under spawn) must not leave
+        both pipe ends open for as long as the traceback lives."""
         with pytest.raises(Exception) as excinfo:
             run_in_subprocess(lambda: 1, mp_context=spawn_ctx, timeout=5)
         # Walk the traceback the way a caller holding the exception would.
@@ -88,10 +85,8 @@ class TestStartFailureCleanup:
 
 class TestInterruptedCleanup:
     def test_a_second_timeout_does_not_strand_the_child(self):
-        """cleanup() runs proc.join(), a gevent switch point, so a caller's
-        enclosing timeout can land between terminate() and kill() — leaving a
-        child that ignores SIGTERM running, reachable only through the
-        multiprocessing state this frame is about to drop."""
+        """cleanup() joins (a switch point): an enclosing timeout between terminate()
+        and kill() must not leave a SIGTERM-ignoring child running."""
 
         class Recording:
             def __init__(self, ctx):
@@ -132,11 +127,8 @@ class TestInterruptedCleanup:
 
 class TestLargeResult:
     def test_receiving_one_does_not_stop_the_hub(self):
-        """poll(0) promises a byte, not a whole frame: recv_bytes then blocks
-        until the last one arrives, on the pipe's blocking fds. At roughly 1.5ms
-        per MB that stopped every greenlet in this process for the length of
-        the transfer — and took the timeout with it, in a module named for
-        gevent-safe polling."""
+        """poll(0) promises a byte, not a frame: a large result must not stop every
+        greenlet while recv_bytes blocks (nor the timeout with it)."""
         size = 128 << 20
         ticks = []
 
@@ -154,18 +146,16 @@ class TestLargeResult:
 
         assert len(result) == size
         worst = max(b - a for a, b in zip(ticks, ticks[1:]))
-        # The bound needs a quiet machine: a shared runner stalled 109ms on
-        # the loads alone. The transfer above still runs there.
+        # The bound needs a quiet machine; the transfer above still runs elsewhere.
         if os.environ.get("CI") != "true":
             assert worst < 0.09, f"hub stalled {worst * 1000:.0f}ms during the receive"
 
 
 class TestSaturatedThreadpool:
     def test_it_does_not_defeat_the_timeout(self):
-        """The receive runs on the hub's threadpool, and its spawn waits on an
-        untimed semaphore for a slot — measured at 2.5s with a backlog — so a
-        pool busy with somebody else's blocking work would hold this function's
-        promise open for as long as that lasts."""
+        """The receive runs on the hub's threadpool, whose spawn can wait on a slot:
+        a pool busy with others' blocking work must not hold this call's promise
+        open."""
         import gevent.monkey
 
         sleep = gevent.monkey.get_original("time", "sleep")
@@ -173,10 +163,8 @@ class TestSaturatedThreadpool:
         released = False
 
         def hold():
-            # Polled, not an Event: get_original's Event still builds on the
-            # patched Condition, and a set() from this greenlet lost its
-            # cross-thread wake — the pool sat out the whole wait, and the
-            # next test's apply() paid for it (measured at 28s).
+            # Polled, not an Event: a set() from this greenlet lost its
+            # cross-thread wake and stalled the pool.
             while not released:
                 sleep(0.05)
 
@@ -200,36 +188,30 @@ class TestSaturatedThreadpool:
 
 class TestBaseExceptionFromTarget:
     def test_it_is_forwarded_rather_than_killing_the_child(self):
-        """A target's own expiring gevent.Timeout is a BaseException. Uncaught,
-        the child died with nothing sent and the caller learned only that a
-        process had exited."""
+        """A target's own expiring gevent.Timeout (a BaseException) is reported to
+        the caller, not a bare process exit."""
         with pytest.raises(Exception) as excinfo:
             run_in_subprocess(raise_gevent_timeout, timeout=30)
         assert "exited with code" not in str(excinfo.value)
         assert "Timeout" in str(excinfo.value)
 
     def test_a_result_that_exits_while_arriving_is_the_call_s_failure(self):
-        """The child serializes the result; the PARENT reconstructs it, running
-        the target's code here. Unguarded, a __reduce__ callable raising
-        SystemExit came out of run_in_subprocess raw — past every ordinary
-        `except Exception` in the caller, and out of a host that never chose to
-        exit."""
+        """The PARENT reconstructs the result, running the target's code: a
+        __reduce__ callable raising SystemExit must not escape raw."""
         with pytest.raises(ProcessError, match="Bad result"):
             run_in_subprocess(returns_a_value_that_exits_on_arrival, timeout=30)
 
     def test_a_failure_whose_traceback_exits_is_still_the_call_s_failure(self):
-        """Deserializing is not the last of the child's code the parent runs:
-        every receiver then reaches for __remote_traceback__ to log it, and a
-        hostile __getattribute__ turned that read into the caller's own exit."""
+        """Reading __remote_traceback__ to log it is also the target's code: a
+        hostile __getattribute__ must not become the caller's own exit."""
         with pytest.raises(Exception):
             run_in_subprocess(raises_a_hostile_traceback, timeout=30)
 
 
 class TestPollIntervalRespectsDeadline:
     def test_a_long_interval_does_not_outlast_the_timeout(self):
-        """The sleep between polls was uncapped, so an interval larger than the
-        timeout slept past the deadline and then reported a timeout for a
-        result that had already arrived."""
+        """The sleep between polls is capped by the deadline: an interval larger
+        than the timeout must not sleep past it."""
         start = time.monotonic()
         with pytest.raises(TimeoutError):
             run_in_subprocess(slow_func, args=(5,), timeout=1.0, poll_interval=30.0)
@@ -238,9 +220,8 @@ class TestPollIntervalRespectsDeadline:
 
 class TestFinalReceiveCheck:
     def test_a_result_arriving_in_the_last_sleep_is_not_a_timeout(self):
-        """The sleep is capped by the deadline, and the loop then exits without
-        looking again — so a result delivered during that sleep was discarded
-        and reported as a timeout."""
+        """A result delivered during the final capped sleep is still returned, not
+        reported as a timeout."""
         assert (
             run_in_subprocess(
                 slow_returning, args=(0.2,), timeout=2.0, poll_interval=30.0
@@ -251,9 +232,8 @@ class TestFinalReceiveCheck:
 
 class TestCleanupTotality:
     def test_a_raising_pipe_close_still_ends_the_child(self, monkeypatch):
-        """cleanup ran its steps in sequence, so the parent pipe close raising
-        skipped the terminate and kill after it: a timed-out child ran its
-        full 30 seconds against a caller that had already been answered."""
+        """The parent pipe close raising must not skip the terminate and kill after
+        it."""
         from gisolate import subprocess as gsub
 
         real_ctx = gsub.proxy.get_default_mp_context()
@@ -301,9 +281,8 @@ class TestCleanupTotality:
     def test_a_custom_context_raising_terminate_still_ends_the_child(
         self, monkeypatch
     ):
-        """The cleanup guards caught OSError only, and a custom mp_context —
-        which is supported — can raise anything from terminate(): the kill
-        escalation after it was skipped and the timed-out child ran on."""
+        """A custom mp_context can make terminate() raise anything, not just OSError:
+        the kill escalation must still run."""
         from multiprocessing.context import SpawnProcess
 
         from gisolate import subprocess as gsub

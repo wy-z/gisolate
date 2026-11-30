@@ -48,10 +48,8 @@ class TestMainHub:
             run_on_main_hub(fail)
 
     def test_run_on_main_hub_propagates_base_exception(self):
-        """A BaseException must complete the result too. Catching only
-        Exception left the marshalled greenlet dead with the result never set,
-        and the caller — the proxy lifecycle waits with no timeout — blocked on
-        an answer that could no longer come."""
+        """A BaseException must complete the result too, or a caller waiting with no
+        timeout blocks forever."""
 
         def killed():
             raise gevent.GreenletExit("marshalled work killed")
@@ -72,9 +70,8 @@ class TestMainHub:
 
 class TestMarshalledInterrupt:
     def test_it_reaches_the_host_not_just_the_waiting_thread(self):
-        """Relaying the interrupt to the waiter is not enough: that waiter is a
-        native thread, where an uncaught KeyboardInterrupt kills only the thread
-        while the host carries on serving. It has to reach the hub as well."""
+        """The interrupt must reach the hub as well as the waiter: on a native
+        thread an uncaught KeyboardInterrupt kills only that thread."""
         script = textwrap.dedent(
             """
             from gevent import monkey
@@ -115,21 +112,15 @@ class TestMarshalledInterrupt:
         proc = subprocess.run(
             [sys.executable, "-c", script], capture_output=True, text=True, timeout=60
         )
-        # Only the host is asserted: the waiter is told first — set_exception
-        # runs before the raise — but the interrupt reaches the main greenlet
-        # before that thread is scheduled again, so its record is a race.
+        # Only the host is asserted: the waiter's record of it is a race.
         assert "HOST INTERRUPTED" in proc.stdout, (proc.stdout, proc.stderr[-500:])
 
 
 class TestSpawnOnMainHubIsolation:
     def test_a_task_that_exits_does_not_end_the_process(self):
-        """gevent forwards a greenlet's SystemExit to the main one, which ends
-        the process. run_on_main_hub has the boundary its AsyncResult gives it;
-        fire-and-forget work had nowhere to record one, and the caller that
-        scheduled it is on another thread with nothing waiting on the outcome.
-
-        Checked in a child, because without the boundary this kills whatever
-        process runs it — including the test session."""
+        """A SystemExit in fire-and-forget work must not end the process (gevent
+        forwards it to the main greenlet). Checked in a child, since failure kills
+        whoever runs it."""
         script = textwrap.dedent(
             """
             from gevent import monkey
@@ -156,9 +147,8 @@ class TestSpawnOnMainHubIsolation:
 
 class TestScheduleRefused:
     def test_a_refused_spawn_reaches_the_waiter(self, monkeypatch):
-        """The loop callback is where a refused gevent.spawn surfaces, and its
-        only audience was the hub's error handler: the waiter — usually on the
-        default unbounded get() — was never told, and wedged for good."""
+        """A refused gevent.spawn in the loop callback must tell the waiter instead
+        of wedging it."""
         import time
 
         import gevent.monkey
@@ -170,9 +160,8 @@ class TestScheduleRefused:
 
         def caller():
             try:
-                # The UNBOUNDED wait, because that is the wedge being tested: a
-                # sliced wait that only polled when a timeout was supplied
-                # would pass a bounded call and still wedge this one.
+                # The UNBOUNDED wait: a sliced wait that only polled with a
+                # timeout would pass a bounded call and still wedge this one.
                 outcome.append(("returned", run_on_main_hub(lambda: 42)))
             except BaseException as e:  # noqa: BLE001 — the outcome IS the test
                 outcome.append(("raised", e))
@@ -196,10 +185,8 @@ class TestScheduleRefused:
 
 class TestShutdown:
     def test_it_is_terminal_for_the_marshal(self):
-        """shutdown() cleared a flag ensure_hub_started set again on the next
-        call, so it was a no-op the moment anything marshaled after it:
-        run_on_main_hub ran the task anyway instead of refusing as documented.
-        Terminal whether or not the hub was captured first."""
+        """shutdown() is terminal: later marshaled calls are refused, whether or not
+        the hub was captured first."""
         hub.shutdown()
         try:
             with pytest.raises(RuntimeError, match="shutting down"):

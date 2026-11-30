@@ -63,11 +63,9 @@ class TestProcessPublisher:
     def test_a_start_that_fails_after_binding_leaves_nothing_behind(
         self, monkeypatch
     ):
-        """Everything fallible has to come before the bind, or be undone. The
-        lock came after it, so a MemoryError there left a bound PUB socket
-        reachable only through the traceback — _transport was still None, so
-        neither close() nor __del__ could release it, and the socket file
-        stayed."""
+        """Everything fallible comes before the bind or is undone: a MemoryError
+        after it must not leave a bound PUB socket and file that close() and
+        __del__ cannot reach."""
         import gevent.lock
 
         def no_room(*_args, **_kwargs):
@@ -257,9 +255,8 @@ def _wait_until(predicate, timeout: float = 5.0, interval: float = 0.02) -> bool
 
 class TestPubSubIntegration:
     def test_close_inside_eager_start_not_resurrected(self):
-        """asyncio.eager_task_factory runs the reader inside create_task; a
-        close() executing there (e.g. from a handler) must not be undone by
-        start()'s remaining code — the subscriber stays closed."""
+        """asyncio.eager_task_factory runs the reader inside create_task: a close()
+        there (e.g. from a handler) must not be undone by start()'s remaining code."""
         addr = _make_addr()
 
         async def main() -> None:
@@ -352,9 +349,9 @@ class TestPubSubIntegration:
             thread.join(timeout=3)
 
     def test_async_subscriber_with_eager_task_factory(self):
-        """Regression: with asyncio.eager_task_factory (3.12+) create_task runs
-        the reader synchronously inside start(); it must not exit against a
-        not-yet-flagged subscriber and silently drop all messages."""
+        """With asyncio.eager_task_factory (3.12+) the reader runs synchronously
+        inside start(); it must not exit against a not-yet-flagged subscriber and
+        drop all messages."""
         addr = _make_addr()
         got: list[tuple[str, Any]] = []
         with _subscriber_thread(
@@ -508,12 +505,8 @@ class TestPubSubIntegration:
             thread.join(timeout=3)
 
     def test_handler_invoked_close_does_not_cancel_siblings(self):
-        """`await sub.close()` from one handler must let sibling handlers finish.
-
-        Regression: previously close() cancelled the reader task, which
-        propagated through asyncio.gather and tore down still-running
-        siblings mid-execution.
-        """
+        """`await sub.close()` from one handler must let sibling handlers finish (the
+        reader cancel must not propagate through gather)."""
         addr = _make_addr()
         ready = threading.Event()
         stop = threading.Event()
@@ -652,14 +645,9 @@ class TestPubSubIntegration:
             thread.join(timeout=3)
 
     def test_handler_close_then_restart_no_stale_reader(self):
-        """close+start from inside a handler must not leave a stale reader live.
-
-        Regression: ``_read_loop`` used to read ``self._transport`` dynamically, so
-        after a handler did ``await sub.close(); sub.start()`` the original
-        reader resumed against the *new* socket, racing the new reader's
-        recv. The reader is now bound to its start-time socket and exits on
-        the first failed recv from the closed old socket.
-        """
+        """close+start from inside a handler must not leave a stale reader live: the
+        reader is bound to its start-time socket and exits on the first failed recv
+        from the closed old one."""
         addr = _make_addr()
         bucket: list[tuple[str, Any]] = []
         ready = threading.Event()
@@ -729,11 +717,10 @@ class TestPubSubIntegration:
 # Runtime matrix: every (pub_runtime, sub_runtime) combination
 # ---------------------------------------------------------------------------
 
-# conftest.py runs ``gevent.monkey.patch_all()``. Under it, two
-# ``asyncio.run()`` calls in different OS threads collide on asyncio's
-# running-loop TLS (Python 3.14 + gevent monkey-patching). For cross-runtime
-# cases below we therefore put the gevent side in a *real* OS thread and run
-# the asyncio side on the main thread — only one ``asyncio.run`` ever lives.
+# conftest.py runs gevent.monkey.patch_all(). Under it, two asyncio.run()
+# calls in different OS threads collide on asyncio's running-loop TLS
+# (3.14 + gevent), so cross-runtime cases put the gevent side in a real OS
+# thread and run the asyncio side on the main thread.
 import gevent.monkey  # noqa: E402
 
 _RealThread = gevent.monkey.get_original("threading", "Thread")
@@ -849,10 +836,8 @@ class TestRuntimeMatrix:
 
 class TestPublisherAddressOwnership:
     def test_closing_an_old_publisher_leaves_the_live_one_reachable(self):
-        """libzmq unlinks an ipc path before binding it, so a restarted
-        publisher silently takes the address over. The departing one must not
-        remove that file: the survivor kept its current subscribers and went
-        invisible to every new connect — a silent half-outage."""
+        """libzmq unlinks an ipc path before binding, so a restarted publisher takes
+        the address over silently: the departing one must not remove that file."""
         addr = _make_addr()
         old = ProcessPublisher(addr, runtime=Runtime.GEVENT).start()
         new = ProcessPublisher(addr, runtime=Runtime.GEVENT).start()
@@ -871,9 +856,7 @@ class TestPublisherAddressOwnership:
             new.close()
 
     def test_a_lone_publisher_removes_its_own_socket(self):
-        """The other half of the rule: with nobody having taken the address
-        over, the file IS ours and must go — a service churning unique
-        addresses would otherwise leave a socket inode behind per publisher."""
+        """With nobody having taken the address over, the file IS ours and must go."""
         addr = _make_addr()
         pub = ProcessPublisher(addr, runtime=Runtime.GEVENT).start()
         assert os.path.exists(addr.removeprefix("ipc://"))
@@ -883,10 +866,8 @@ class TestPublisherAddressOwnership:
 
 class TestGeventReaderBackpressure:
     def test_the_reader_waits_for_its_handlers(self):
-        """Draining ahead of the handlers defeats what SUB's receive queue and
-        PUB's high-water mark are for — dropping at the publisher — and turns a
-        handler slower than the stream into unbounded live greenlets, each
-        holding its payload."""
+        """Draining ahead of the handlers would defeat SUB's receive queue and PUB's
+        high-water mark and turn a slow handler into unbounded live greenlets."""
         addr = _make_addr()
         active, peak = [], []
 
@@ -914,12 +895,9 @@ class TestGeventReaderBackpressure:
 
 class TestHandlerExitIsolation:
     def test_a_handler_that_exits_does_not_take_the_host_with_it(self):
-        """SystemExit raised inside a handler is re-raised into the event loop
-        by Task.__step, or forwarded by gevent to the main greenlet — either
-        way ending the subscriber host, which is the opposite of what "an
-        exception in one handler is logged but does not kill the reader"
-        promises. An operator's Ctrl-C does not arrive here: it lands where the
-        main thread is, not inside a handler."""
+        """SystemExit raised inside a handler must not end the subscriber host
+        (asyncio re-raises it into the loop; gevent forwards it to the main
+        greenlet): a handler exception is logged, not fatal."""
 
         def exiting(_topic, _payload):
             raise SystemExit(2)
@@ -942,10 +920,9 @@ class TestHandlerExitIsolation:
         asyncio.run(go())
 
     def test_the_operators_interrupt_is_not_absorbed(self):
-        """Measured, and the opposite of what round 33 assumed: a real SIGINT is
-        raised in whatever greenlet is running on the main OS thread, so it
-        lands inside the handler — not in the main greenlet. Caught as a client
-        failure, Ctrl-C stops working on a subscriber host."""
+        """A real SIGINT is raised in whatever greenlet runs on the main OS thread,
+        so it lands inside the handler: it must not be caught as a client failure,
+        or Ctrl-C stops working on a subscriber host."""
         script = textwrap.dedent(
             """
             from gevent import monkey
@@ -994,10 +971,8 @@ class TestHandlerExitIsolation:
 
 class TestSubscriberSpawnRefused:
     def test_a_refused_spawn_leaves_the_subscriber_startable(self, monkeypatch):
-        """The transport is published before the reader exists, so
-        a spawn that refuses left the subscriber claiming to be up with nothing
-        reading — and start() no-ops on the retry. Its async twin already rolled
-        this back."""
+        """A refused reader spawn must not leave the subscriber claiming to be up
+        with nothing reading: the retry works."""
         real_spawn = gevent.spawn
 
         def refuse(fn, *args, **kwargs):
@@ -1020,13 +995,10 @@ class TestPublishGenerationBound:
     def test_a_parked_publish_does_not_send_on_the_next_generation(
         self, monkeypatch
     ):
-        """A publish parked on generation A's send lock can resume after a
-        close+start has published B — and re-reading ``self`` sent A's message
-        on B's socket while holding A's lock, beside a publish legitimately
-        holding B's, interleaving their multipart frames. Constructed the way
-        the bridge's stale-generation test does: the post-race state is
-        installed directly, because the wake ordering that produces it live is
-        the hub's to choose."""
+        """A publish parked on generation A's send lock must not, after a
+        close+start published B, send A's message on B's socket and interleave
+        frames with B's own publish. The post-race state is installed directly,
+        as in the bridge's stale-generation test."""
         import zmq
         import zmq.green
 
@@ -1071,12 +1043,8 @@ class TestPublishGenerationBound:
             pub.close()
 
     def test_a_stale_closer_leaves_the_restarted_generation_alone(self):
-        """Two closers race a restart: the winner closes generation A and
-        starts B without yielding — a PUB transport's close has no green op
-        to switch on — while the loser, parked on A's lock behind a publisher
-        mid-send, is scheduled but not yet run. The loser then wakes holding
-        a lock nothing current uses, and used to re-read ``self`` and tear
-        down the generation the restart had just published."""
+        """Two closers race a restart: the winner closes A and starts B without
+        yielding; the loser, parked on A's lock, must not wake and tear down B."""
         pub = ProcessPublisher(_make_addr()).start()
         lock_a = pub._send_lock
         lock_a.acquire()  # stand in for a publisher mid-send

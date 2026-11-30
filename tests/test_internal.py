@@ -139,10 +139,8 @@ class TestSuppressMainReimport:
         assert _init_main_keys() == {"init_main_from_path"}
 
     def test_a_start_elsewhere_keeps_its_main_preparation(self, script_main):
-        """The gate covers only the greenlet or thread holding it. A process-wide
-        patch also stripped an unrelated Process started from another greenlet
-        or thread meanwhile, whose __main__-defined target then failed to
-        resolve in its child."""
+        """The gate covers only the greenlet or thread holding it, not an unrelated
+        Process started elsewhere meanwhile."""
         import gevent.event
         import gevent.monkey
 
@@ -171,10 +169,8 @@ class TestSuppressMainReimport:
 
 class TestWrapExceptionBaseException:
     def test_a_reducer_raising_a_base_exception_still_wraps(self):
-        """wrap_exception runs inside somebody's `except` block, so anything
-        escaping it is caught by nothing above either: no reply for the caller,
-        and in the asyncio worker a SystemExit escaping the task kills the
-        worker for every client."""
+        """wrap_exception runs inside somebody's `except`, so nothing may escape it:
+        an escaping SystemExit would kill the asyncio worker for every client."""
 
         class HostileReducer(Exception):
             def __reduce__(self):
@@ -197,9 +193,8 @@ class TestWrapExceptionBaseException:
         assert "<unprintable>" in str(wrapped)
 
     def test_a_hostile_setattr_still_wraps(self):
-        """Attaching the remote traceback is a convenience; losing the reply
-        over it is the worst trade in this function. __slots__ raises
-        AttributeError, but a custom __setattr__ can raise anything."""
+        """Attaching the remote traceback is a convenience: a failing __setattr__ (it
+        can raise anything) must not lose the reply."""
 
         class Hostile(Exception):
             def __setattr__(self, name, value):
@@ -256,9 +251,8 @@ def _short_addr():
 
 
 class TestZmqTransportOpen:
-    """Every stage can fail, and a context left open outlives the failure —
-    under serve(), in a process that survives it, where it wedges the next
-    term(). Only the bind stage was covered before."""
+    """Every stage can fail, and a context left open outlives the failure and
+    wedges the next term()."""
 
     @pytest.mark.parametrize("stage", ["socket", "setsockopt", "bind"])
     def test_a_failure_takes_the_transport_with_it(self, stage):
@@ -284,10 +278,8 @@ class TestZmqTransportOpen:
         assert rec.termed == 1 and rec.closed == [0]
 
     def test_a_failing_claim_takes_it_too(self, monkeypatch):
-        """The claim is the LAST step, and it was outside the guard: it stats
-        the file, so an interrupt can land in it, and what it leaves behind is
-        a bound socket with its context — reachable only through the traceback,
-        with no lease to unlink the file it bound either."""
+        """The claim is the LAST step and sits inside the guard: an interrupt in its
+        stat must not leave a bound socket with its context and no lease."""
 
         def interrupted(_address):
             raise KeyboardInterrupt("landed in the stat")
@@ -310,8 +302,8 @@ class TestZmqTransportClose:
         transport.close()  # must not raise, must not touch a new file
 
     def test_a_term_that_hangs_still_releases_the_lease(self, tmp_path):
-        """term() switches under zmq.green, so a caller's enclosing timeout can
-        land inside it. Sequential suppression would skip the unlink."""
+        """term() switches under zmq.green, so an enclosing timeout can land inside
+        it: the unlink must still happen."""
         path = tmp_path / "t.sock"
         path.write_bytes(b"")
 
@@ -329,8 +321,8 @@ class TestZmqTransportClose:
 
 class TestIpcLease:
     def test_a_claim_spares_the_file_a_replacement_bound(self):
-        """libzmq unlinks an ipc path before binding it, so a replacement takes
-        the address over silently. The departing owner must leave it alone."""
+        """libzmq unlinks an ipc path before binding, so a replacement takes the
+        address over silently: the departing owner leaves it alone."""
         addr = _short_addr()
         path = addr.removeprefix("ipc://")
         old = ZmqTransport.open(zmq.green.Context, zmq.ROUTER, addr, bind=True)
@@ -354,16 +346,16 @@ class TestIpcLease:
             server.close()
 
     def test_a_private_lease_removes_what_it_finds(self, tmp_path):
-        """The proxy's model: it connects, its CHILD binds, and the address is
-        one nobody else can name — so there is no inode of ours to match."""
+        """The proxy's model: it connects, its CHILD binds, and nobody else can name
+        the address, so there is no inode of ours to match."""
         path = tmp_path / "child.sock"
         path.write_bytes(b"")
         _internal.IpcLease.private(f"ipc://{path}").release()
         assert not path.exists()
 
     def test_an_abstract_endpoint_is_left_alone(self, tmp_path, monkeypatch):
-        """``ipc://@name`` is a Linux abstract endpoint with no file at all, and
-        address[6:] would be a RELATIVE path naming somebody else's."""
+        """``ipc://@name`` is a Linux abstract endpoint with no file: address[6:]
+        must not be treated as a relative path."""
         monkeypatch.chdir(tmp_path)
         bystander = tmp_path / "name"
         bystander.write_bytes(b"")
@@ -376,12 +368,8 @@ class TestIpcLease:
 
 class TestClaimWithoutAStat:
     def test_a_failed_stat_fails_the_open_and_removes_the_file(self, monkeypatch):
-        """A stat failure after a successful bind must not degrade the claim:
-        answering none() silently discarded ownership (the file outlived every
-        close), and a private fallback was worse — a blind unlink lasting the
-        transport's LIFETIME, so a server legitimately rebinding the address
-        later would have its endpoint removed by ours closing. claim() raises
-        instead, into open()'s rollback, whose blind unlink spans microseconds."""
+        """A stat failure after a successful bind must not degrade the claim to none
+        or to a blind unlink: claim() raises into open()'s rollback instead."""
         import pathlib
 
         sock_file = pathlib.Path(
@@ -405,9 +393,8 @@ class TestClaimWithoutAStat:
 
 class TestReleaseRetries:
     def test_a_transient_stat_failure_keeps_the_claim(self, monkeypatch):
-        """release() used to clear its path before the fallible stat/unlink, so
-        one transient failure orphaned the file for good — the retry a later
-        release could have been found nothing left to do."""
+        """release() keeps its claim across a transient stat/unlink failure so a
+        later release can retry."""
         import pathlib
 
         sock_file = pathlib.Path(
@@ -432,9 +419,8 @@ class TestReleaseRetries:
         assert not sock_file.exists(), "the retry found nothing left to do"
 
     def test_a_memory_error_neither_raises_nor_loses_the_claim(self, monkeypatch):
-        """The stat's result is an allocation, so release can fail with more
-        than OSError — and it sits inside callers' finally blocks, where the
-        never-raises contract is what keeps the rest of a teardown running."""
+        """release() never raises, whatever the stat fails with: it sits inside
+        callers' finally blocks."""
         import pathlib
 
         sock_file = pathlib.Path(
@@ -459,9 +445,8 @@ class TestReleaseRetries:
         assert not sock_file.exists()
 
     def test_a_second_close_retries_a_failed_release(self, monkeypatch):
-        """A transient failure in close()'s release had no retry path: the
-        owners had already detached the transport, and every later close()
-        returned early."""
+        """A transient failure in close()'s release leaves a retry path for a later
+        close()."""
         import pathlib
 
         sock_file = pathlib.Path(
@@ -485,10 +470,8 @@ class TestReleaseRetries:
         assert not sock_file.exists(), "the second close never retried"
 
     def test_a_dropped_transport_still_releases_a_retained_claim(self, monkeypatch):
-        """An owner that closed its transport and dropped the reference has no
-        retry path of its own: the claim a failed release retained lived
-        inside an object nothing pointed at, and the file was permanent.
-        __del__ is the last hand that can still unlink it."""
+        """An owner that closed its transport and dropped it has no retry path of
+        its own: __del__ is the last hand that can still unlink the file."""
         import gc
         import pathlib
 
@@ -516,10 +499,8 @@ class TestReleaseRetries:
 
 class TestCloseOrder:
     def test_the_lease_is_released_before_term(self):
-        """term() is a switch point: a blind rollback lease held across it
-        widened its unlink window from microseconds to however long the
-        greenlet stays switched out — long enough for a replacement bind to
-        land under it."""
+        """term() is a switch point: a blind rollback lease must not stay held
+        across it long enough for a replacement bind to land under it."""
         order = []
 
         class FakeSock:
@@ -537,8 +518,7 @@ class TestCloseOrder:
             def release(self):
                 order.append("release")
 
-        # Held through the assert: dropping it would run __del__'s lease
-        # retry and append a fourth event before we look.
+        # Held through the assert: dropping it would run __del__'s lease retry.
         transport = ZmqTransport(FakeSock(), FakeCtx(), FakeLease())
         transport.close()
         assert order == ["sock", "release", "term"]
