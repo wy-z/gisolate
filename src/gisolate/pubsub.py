@@ -339,36 +339,22 @@ class ProcessSubscriber(_PubSubBase):
         import zmq.asyncio
 
         loop = asyncio.get_running_loop()
-        transport = self._connect_sub(zmq.asyncio.Context)
-        # Before the reader: an eager task factory runs it inside create_task.
-        self._transport = transport
-        try:
-            self._reader = loop.create_task(self._read_loop_async(transport))
-        except BaseException:
-            # A refusing task factory leaves nothing claimed, or start() would
-            # no-op on the retry over a reader-less transport.
-            self._transport = None
-            transport.close()
-            raise
+        self._connect_sub(
+            zmq.asyncio.Context, lambda t: loop.create_task(self._read_loop_async(t))
+        )
 
     def _start_gevent(self) -> None:
         import gevent
         import zmq.green
 
-        transport = self._connect_sub(zmq.green.Context)
-        self._transport = transport  # before spawn, mirroring _start_async
-        try:
-            self._reader = gevent.spawn(self._read_loop_gevent, transport)
-        except BaseException:
-            # Same rollback as _start_async's.
-            self._transport = None
-            transport.close()
-            raise
+        self._connect_sub(
+            zmq.green.Context, lambda t: gevent.spawn(self._read_loop_gevent, t)
+        )
 
-    def _connect_sub(self, context_factory: Any) -> _internal.ZmqTransport:
+    def _connect_sub(self, context_factory: Any, start_reader: Callable) -> None:
         import zmq
 
-        return _internal.ZmqTransport.open(
+        transport = _internal.ZmqTransport.open(
             context_factory,
             zmq.SUB,
             self._addr,
@@ -377,6 +363,16 @@ class ProcessSubscriber(_PubSubBase):
                 (zmq.SUBSCRIBE, prefix.encode("utf-8")) for prefix in self._handlers
             ],
         )
+        # Before the reader: an eager task factory runs it inside create_task.
+        self._transport = transport
+        try:
+            self._reader = start_reader(transport)
+        except BaseException:
+            # A refused task or spawn leaves nothing claimed, or start() would
+            # no-op on the retry over a reader-less transport.
+            self._transport = None
+            transport.close()
+            raise
 
     def subscribe(self, topic_prefix: str, handler: Handler) -> None:
         """Register ``handler`` for topics starting with ``topic_prefix``.
