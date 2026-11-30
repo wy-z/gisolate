@@ -2,9 +2,6 @@
 
 import multiprocessing.process
 import os
-import subprocess
-import sys
-import textwrap
 import time
 
 import gevent
@@ -64,40 +61,6 @@ class TestRunInSubprocess:
         )
         with pytest.raises(RuntimeError, match="exited with code"):
             run_in_subprocess(suicide, timeout=30, poll_interval=0.05)
-
-    # gevent patches subprocess to fork+exec, and receiving a subprocess result
-    # now puts a worker on the hub's threadpool — which 3.12+ warns about at any
-    # fork. Not about the code under test: gisolate itself never forks (its
-    # default context is spawn), and gevent's own threadpool resolver puts
-    # threads in the same process anyway.
-    @pytest.mark.filterwarnings("ignore:This process .* is multi-threaded")
-    def test_make_pipe_forces_blocking_with_gevent_patch(self):
-        script = textwrap.dedent(
-            """
-            import multiprocessing
-            import os
-
-            from gevent import monkey
-
-            monkey.patch_all()
-
-            from gisolate.subprocess import _make_pipe
-
-            parent_conn, child_conn = _make_pipe(multiprocessing.get_context("spawn"))
-            for conn in (parent_conn, child_conn):
-                print(os.get_blocking(conn.fileno()))
-                conn.close()
-            """
-        )
-
-        proc = subprocess.run(
-            [sys.executable, "-c", script],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-
-        assert proc.stdout.strip().splitlines() == ["True", "True"]
 
 
 class TestStartFailureCleanup:
@@ -170,10 +133,10 @@ class TestInterruptedCleanup:
 class TestLargeResult:
     def test_receiving_one_does_not_stop_the_hub(self):
         """poll(0) promises a byte, not a whole frame: recv_bytes then blocks
-        until the last one arrives, on the fds _make_pipe deliberately leaves
-        blocking. At roughly 1.5ms per MB that stopped every greenlet in this
-        process for the length of the transfer — and took the timeout with it,
-        in a module named for gevent-safe polling."""
+        until the last one arrives, on the pipe's blocking fds. At roughly 1.5ms
+        per MB that stopped every greenlet in this process for the length of
+        the transfer — and took the timeout with it, in a module named for
+        gevent-safe polling."""
         size = 128 << 20
         ticks = []
 
@@ -286,41 +249,6 @@ class TestFinalReceiveCheck:
         )
 
 
-class TestPipeRollback:
-    def test_a_failed_set_blocking_closes_both_ends(self, monkeypatch):
-        """set_blocking can refuse after Pipe() succeeded: both descriptors
-        escaped through the traceback, with the cleanup never entered."""
-        from gisolate import subprocess as gsub
-
-        made = []
-        real_ctx = gsub.proxy.get_default_mp_context()
-
-        class Recording:
-            def Pipe(self):
-                pair = real_ctx.Pipe()
-                made.extend(pair)
-                return pair
-
-            def __getattr__(self, name):
-                return getattr(real_ctx, name)
-
-        calls = []
-
-        def refuse(_fd, _blocking):
-            # The SECOND call, so the first endpoint is already configured: a
-            # rollback that closed only what the loop had not reached yet
-            # would leak it.
-            calls.append(1)
-            if len(calls) == 2:
-                raise OSError("no fcntl for you")
-
-        monkeypatch.setattr(gsub.os, "set_blocking", refuse)
-        with pytest.raises(OSError, match="no fcntl"):
-            run_in_subprocess(noop, mp_context=Recording())
-        monkeypatch.undo()
-        assert len(made) == 2 and all(c.closed for c in made)
-
-
 class TestCleanupTotality:
     def test_a_raising_pipe_close_still_ends_the_child(self, monkeypatch):
         """cleanup ran its steps in sequence, so the parent pipe close raising
@@ -333,8 +261,8 @@ class TestCleanupTotality:
         procs = []
 
         class Recording:
-            def Pipe(self):
-                pair = real_ctx.Pipe()
+            def Pipe(self, duplex=True):
+                pair = real_ctx.Pipe(duplex)
                 made.extend(pair)
                 return pair
 

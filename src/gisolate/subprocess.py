@@ -1,7 +1,6 @@
 """Run a function in an isolated subprocess with gevent-safe polling."""
 
 import logging
-import os
 import time
 from typing import Any, Callable
 
@@ -12,30 +11,6 @@ from . import _internal, proxy
 log = logging.getLogger(__name__)
 
 _EMPTY = object()
-
-
-def _make_pipe(mp: Any) -> tuple[Any, Any]:
-    """Create a Pipe with blocking fd semantics.
-
-    gevent's socket monkey patch can leave ``multiprocessing.Pipe()`` backed by
-    non-blocking ``socketpair()`` fds. ``Connection.send_bytes()`` expects a
-    blocking fd and may raise ``BlockingIOError`` under load if ``O_NONBLOCK``
-    leaks through.
-    """
-    parent_conn, child_conn = mp.Pipe()
-    try:
-        for conn in (parent_conn, child_conn):
-            os.set_blocking(conn.fileno(), True)
-        return parent_conn, child_conn
-    except BaseException:
-        # set_blocking can refuse — and a caller keeping the traceback keeps
-        # both descriptors with it. Nested, so the first close failing cannot
-        # skip the second. Same rollback the Process construction below has.
-        try:
-            parent_conn.close()
-        finally:
-            child_conn.close()
-        raise
 
 
 def _worker(conn: Any, fn: Callable, fn_args: tuple, fn_kwargs: dict) -> None:
@@ -145,11 +120,11 @@ def run_in_subprocess(
         try:
             # On the hub's threadpool, because poll(0) promises a byte and not
             # a whole frame: recv_bytes then blocks until the last one arrives,
-            # on fds _make_pipe deliberately leaves blocking. Measured at
-            # roughly 1.5ms per MB — a 512MB result stopped every greenlet in
-            # this process for 773ms, and took the timeout below with it, which
-            # is the one thing a module named for gevent-safe polling must not
-            # do. The deserialize that follows is CPU and has no such excuse.
+            # on the pipe's blocking fds. Measured at roughly 1.5ms per MB — a
+            # 512MB result stopped every greenlet in this process for 773ms,
+            # and took the timeout below with it, which is the one thing a
+            # module named for gevent-safe polling must not do. The deserialize
+            # that follows is CPU and has no such excuse.
             #
             # Under our own deadline, because apply() has none of its own: it
             # waits on an untimed semaphore for a pool slot, so a threadpool
@@ -190,24 +165,15 @@ def run_in_subprocess(
             case _:
                 raise RuntimeError(f"Malformed subprocess message: {msg!r}")
 
-    parent_conn, child_conn = _make_pipe(mp)
+    # One-way: os.pipe() fds stay blocking under patch_all, where a duplex
+    # Pipe's socketpair() comes back non-blocking and send_bytes() can raise.
+    parent_conn, child_conn = mp.Pipe(duplex=False)
     try:
-        # Inside, because construction can fail too — a context refusing the
-        # configuration, or resource exhaustion — and both ends of the pipe are
-        # already open by now. Left to the caller's traceback they stay that way.
         proc = mp.Process(
             target=_worker,
             args=(child_conn, target, args, kwargs or {}),
             daemon=daemon,
         )
-    except BaseException:
-        try:
-            parent_conn.close()
-        finally:
-            child_conn.close()
-        raise
-
-    try:
         with _internal.suppress_main_reimport():
             proc.start()
     except BaseException:
