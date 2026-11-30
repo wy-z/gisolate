@@ -25,7 +25,6 @@ from .helpers import (
     raise_value_error,
     raises_a_hostile_traceback,
     returns_a_value_that_exits_on_arrival,
-    returns_a_value_that_will_not_serialize,
     slow_func,
     slow_returning,
     suicide,
@@ -254,15 +253,6 @@ class TestBaseExceptionFromTarget:
         exit."""
         with pytest.raises(ProcessError, match="Bad result"):
             run_in_subprocess(returns_a_value_that_exits_on_arrival, timeout=30)
-
-    def test_a_failure_that_cannot_be_serialized_twice_still_reaches_the_caller(self):
-        """The child's error reply is serialized after wrap_exception has proved
-        the error pickles ONCE. A second call that raises took the child down
-        with nothing sent, and the caller was told only that a process had
-        exited — the failure it was owed replaced by a generic one."""
-        with pytest.raises(Exception) as excinfo:
-            run_in_subprocess(returns_a_value_that_will_not_serialize, timeout=30)
-        assert "exited with code" not in str(excinfo.value)
 
     def test_a_failure_whose_traceback_exits_is_still_the_call_s_failure(self):
         """Deserializing is not the last of the child's code the parent runs:

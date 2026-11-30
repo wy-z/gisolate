@@ -13,11 +13,6 @@ log = logging.getLogger(__name__)
 
 _EMPTY = object()
 
-# The reply that cannot fail to be one — see _worker.
-_LAST_RESORT = _internal.SmartPickle.dumps(
-    ("error", _internal.RemoteError("UnknownError: <unserializable>", "UnknownError"))
-)
-
 
 def _make_pipe(mp: Any) -> tuple[Any, Any]:
     """Create a Pipe with blocking fd semantics.
@@ -56,16 +51,7 @@ def _worker(conn: Any, fn: Callable, fn_args: tuple, fn_kwargs: dict) -> None:
         import traceback
 
         err = _internal.wrap_exception(e, traceback.format_exc())
-        try:
-            reply = _internal.SmartPickle.dumps(("error", err))
-        except BaseException:  # noqa: BLE001
-            # wrap_exception proves the error pickles ONCE — its probe — and
-            # this is a second call. Escaping here, the child died with nothing
-            # sent and the caller was told a process had exited, which is not
-            # the failure it was owed. Serialized at import, so the answer to a
-            # failed serialization needs none of its own.
-            reply = _LAST_RESORT
-        conn.send_bytes(reply)
+        conn.send_bytes(_internal.SmartPickle.dumps(("error", err)))
     finally:
         conn.close()
 

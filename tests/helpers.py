@@ -688,10 +688,6 @@ def raises_a_hostile_traceback():
     raise HostileTraceback("the failure the caller is owed")
 
 
-def returns_a_value_that_will_not_serialize():
-    return FailsToSerializeHostilely()
-
-
 _unwind_order: list[str] = []
 
 
