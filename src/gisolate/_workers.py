@@ -22,14 +22,12 @@ OK = b"\x01"
 ERR = b"\x00"
 SHUTDOWN = b""
 
-# The teardown's graces: how long in-flight handlers get before what is left is
-# killed or cancelled, and then how long the one client build (never cancelled)
-# gets before it is abandoned. Module attributes so a test can shorten them.
+# Teardown graces: for in-flight handlers, then for the one client build (which
+# is never cancelled). Module attributes so a test can shorten them.
 _HANDLER_DRAIN_GRACE = 6.0
 _BUILD_DRAIN_GRACE = 6.0
 
-# Serialized once, at import, so the path that answers a failed serialization
-# never has to serialize anything itself.
+# Serialized at import, so the reply to a failed serialization needs none.
 _LAST_RESORT = _internal.SmartPickle.dumps(
     _internal.RemoteError("UnknownError: <unserializable>", "UnknownError")
 )
@@ -38,17 +36,10 @@ _LAST_RESORT = _internal.SmartPickle.dumps(
 def safe_dumps(data: Any, ok: bool) -> tuple[bytes, bool]:
     """Serialize data, falling back to wrapped error on failure.
 
-    BaseException too, for the reason the client call already catches it: this
-    is the last step before a reply goes on the wire. A ``__reduce__`` raising
-    one otherwise kills the handler with nothing sent, stranding the caller
-    until its own grace expires; in the asyncio worker a SystemExit escaping a
-    task takes the whole worker down with it.
-
-    The cost is knowingly paid: a SIGINT delivered during these few
-    instructions is indistinguishable from one a hostile reducer raised, so it
-    becomes an error reply instead of stopping a ``serve()`` host. That window
-    is one serialization call and the operator's next Ctrl-C still lands —
-    against a worker that dies mid-reply for every client.
+    Catches BaseException: a ``__reduce__`` raising one would otherwise send no
+    reply, stranding the caller, and a SystemExit escaping an asyncio task ends
+    the worker. Accepted cost: a SIGINT landing inside this one call becomes an
+    error reply instead of stopping a ``serve()`` host.
     """
     try:
         return _internal.SmartPickle.dumps(data), ok
@@ -57,25 +48,17 @@ def safe_dumps(data: Any, ok: bool) -> tuple[bytes, bool]:
         try:
             return _internal.SmartPickle.dumps(err), False
         except BaseException:  # noqa: BLE001
-            # wrap_exception proves the error pickles ONCE — its probe — and
-            # this is a second call: a reducer that answers differently, or a
-            # MemoryError on a large error object, escaped from here with the
-            # first reply's guard already behind it. A constant serialized at
-            # import is the one reply that cannot fail to be one.
+            # wrap_exception's probe pickled it once; a second pickle can still
+            # fail (a reducer that answers differently, a MemoryError).
             return _LAST_RESORT, False
 
 
 def safe_close(client: Any) -> None:
     """Safely call client.close() if it exists.
 
-    SystemExit as well: a client calling sys.exit(2) in its own cleanup is that
-    client's decision, and under serve() it would otherwise end a host that had
-    already released everything. KeyboardInterrupt is the operator's and is not
-    in the list.
-
-    The lookup is inside the guard, not before it: a __getattr__ or a property
-    runs the client's code just as close() does, and a SystemExit from there
-    used to leave serve() by a route the call itself no longer could.
+    SystemExit too: a client's sys.exit() in its own cleanup must not end a
+    serve() host. The lookup is inside the guard because a ``__getattr__`` or
+    property runs client code just as close() does.
     """
     try:
         if close := getattr(client, "close", None):
@@ -89,8 +72,7 @@ def _malformed(exc: BaseException) -> Exception:
     try:
         detail = repr(exc)
     except BaseException:  # noqa: BLE001
-        # __repr__ is the client's code as much as __str__ is, and this runs
-        # in the request loop: letting it out ends the worker.
+        # __repr__ is client code too; escaping here ends the request loop.
         detail = "<unprintable>"
     return _internal.wrap_exception(
         ValueError(f"malformed request: {detail}"), traceback.format_exc()
@@ -113,20 +95,16 @@ def gevent_worker(cfg: WorkerConfig, patch_kwargs: dict):
 
     gevent.get_hub()
 
-    # Everything that can fail is built before the transport exists — the
-    # loads, the locks, and every nested function object below — so no failure
-    # here can strand a bound socket outside the cleanup at the bottom: serve()
-    # runs this in a process that survives the exception. The defs close over
-    # ``sock`` and read it at call time, which is after the open.
+    # Everything fallible (loads, locks, the nested defs) is built before the
+    # transport, so a failure cannot strand a bound socket in a serve() host.
+    # The defs read ``sock`` at call time, after the open.
     factory = dill.loads(cfg.factory_bytes)
     client = None
     client_lock = gevent.lock.RLock()
-    # The teardown's admission fence. kill() is not one: a handler parked on
-    # client_lock whose wake was queued by the release BEFORE the kill batch
-    # ran resumes ahead of its own GreenletExit, passes the deadline check,
-    # and starts its call after the grace expired (measured: the wake and the
-    # throw are both hub callbacks, FIFO). Set between the join giving up and
-    # the kill, read at _invoke's yield-free admission points.
+    # Teardown's admission fence, set between the join giving up and the kill.
+    # kill() alone is not one: a handler whose client_lock wake was queued
+    # before the kill batch resumes ahead of its GreenletExit (both are FIFO hub
+    # callbacks) and would start its call after the grace.
     stopping = False
     send_lock = gevent.lock.Semaphore()
     # Unbounded group + explicit slot semaphore: admission happens inside
@@ -141,34 +119,26 @@ def gevent_worker(cfg: WorkerConfig, patch_kwargs: dict):
                 sock.send_multipart([identity, req_id, OK if ok else ERR, resp])
 
     def _invoke(method: str, args: tuple, kwargs: dict, deadline: float):
-        # Returns (ok, payload) instead of raising: an exception escaping
-        # this greenlet would make gevent print an unhandled-greenlet
-        # traceback to stderr for every client error, and handle() would
-        # never send a reply. GreenletExit (kill, or client-raised) must
-        # still propagate as the greenlet's outcome.
+        # Returns (ok, payload) rather than raising, or gevent prints an
+        # unhandled-greenlet traceback for every client error. GreenletExit
+        # still propagates as the greenlet's outcome.
         nonlocal client
         try:
             with client_lock:
                 if stopping:
-                    # The fence: our wake was queued ahead of the kill's
-                    # GreenletExit, but the grace is over. This is that kill,
-                    # taken one wake early — before a build, not after.
+                    # The fence: the teardown's kill, taken one wake early.
                     raise gevent.GreenletExit("worker stopping")
                 if client is None:
                     # An expired request must not trigger one-time client init.
                     if time.monotonic() >= deadline:
                         raise TimeoutError(f"{method} timed out")
                     client = factory()
-            # The lookup comes BEFORE the fence: it is client code — a lazy
-            # proxy's __getattribute__ can yield — and a yield between the
-            # fence and the call would reopen the window the fence closes.
+            # Looked up before the re-check: the lookup is client code and can
+            # yield, which between the check and the call reopens the window.
             fn = getattr(client, method)
-            # Admission re-checked at the last yield-free instant before the
-            # client call: hub-callback backlog, client_lock contention, a
-            # slow factory() or attribute lookup can delay this greenlet past
-            # the deadline even when the spawning handler saw budget
-            # remaining — or past the teardown's fence, which no deadline
-            # check notices.
+            # Re-checked at the last yield-free point before the call: lock
+            # contention or a slow factory() can carry us past the deadline,
+            # or past the fence, after handle() checked.
             if stopping:
                 raise gevent.GreenletExit("worker stopping")
             if time.monotonic() >= deadline:
@@ -177,14 +147,9 @@ def gevent_worker(cfg: WorkerConfig, patch_kwargs: dict):
         except gevent.GreenletExit:
             raise
         except KeyboardInterrupt:
-            # The operator's, not the client's. Measured: a real SIGINT is
-            # raised in whatever greenlet is running on the main OS thread, so
-            # under serve() it lands HERE — and answering it with a reply is how
-            # Ctrl-C stops working on the host.
             raise
         except BaseException as e:
-            # BaseException too: a client's own escaping gevent.Timeout is one,
-            # and letting it kill this greenlet costs the caller a reply.
+            # BaseException: a client's escaping gevent.Timeout still gets a reply.
             return False, _internal.wrap_exception(e, traceback.format_exc())
 
     def handle(
@@ -196,29 +161,22 @@ def gevent_worker(cfg: WorkerConfig, patch_kwargs: dict):
         deadline: float,
     ):
         try:
-            # Budget from request-accept time so time spent waiting for a
-            # slot counts against the timeout (else a queued call can run
-            # after the caller already gave up).
+            # The deadline bounds the slot wait too, or a queued call could run
+            # after its caller gave up.
             remaining = deadline - time.monotonic()
             if remaining <= 0 or (slots is not None and not slots.acquire(timeout=remaining)):
                 raise TimeoutError(f"{method} timed out")
-            # The client call runs on its own greenlet: a deadline raised
-            # into client code can be swallowed by retry-on-Exception loops,
-            # but kill()'s GreenletExit is a BaseException no such loop can
-            # catch (a client catching BaseException leaks its slot until
-            # restart — unbeatable). The slot is released only when the
-            # greenlet is truly dead — kill(block=False) leaves the call
-            # unwinding, and freeing the slot before that breaks
-            # max_concurrency. Spawned into handlers so shutdown's join
-            # waits for unwinding calls, not just their handle greenlets.
-            # (rawlink runs in the hub; Semaphore.release never blocks.)
+            # The call runs on its own greenlet so the deadline can kill() it:
+            # GreenletExit escapes retry-on-Exception loops (a client catching
+            # BaseException keeps its slot — unbeatable). A rawlink frees the
+            # slot once the greenlet is truly dead, not at kill(block=False), or
+            # max_concurrency breaks. In ``handlers`` so teardown joins
+            # unwinding calls too.
             try:
                 g = handlers.spawn(_invoke, method, args, kwargs, deadline)
             except BaseException:
-                # The slot is released by the link, and here there is no
-                # greenlet to link to: a spawn the hub refuses would otherwise
-                # consume a slot for the life of the worker, and with
-                # max_concurrency=1 no call ever runs again.
+                # No greenlet to link the release to: free the slot here, or it
+                # leaks for the life of the worker.
                 if slots is not None:
                     slots.release()
                 raise
@@ -227,14 +185,9 @@ def gevent_worker(cfg: WorkerConfig, patch_kwargs: dict):
                 try:
                     g.rawlink(lambda _g: release())
                 except BaseException:
-                    # The spawn took, so _invoke is scheduled and WILL run —
-                    # releasing alone let a second call in beside it, and the
-                    # error reply below claimed a call had failed while its
-                    # side effects landed anyway. It has not started yet, so
-                    # the kill keeps it from ever running, and both stay true.
-                    # The release is in a finally: the kill can itself refuse
-                    # under the same pressure, and skipping the release wedged
-                    # max_concurrency=1 for the life of the worker.
+                    # _invoke is scheduled but not started: kill it so it never
+                    # runs beside the next call while we report a failure. The
+                    # release is in a finally because the kill can refuse too.
                     try:
                         g.kill(block=False)
                     finally:
@@ -269,32 +222,23 @@ def gevent_worker(cfg: WorkerConfig, patch_kwargs: dict):
             try:
                 method, args, kwargs, deadline = _internal.SmartPickle.loads(payload)
             except KeyboardInterrupt:
-                # The operator's. Answering it as a malformed request is how
-                # Ctrl-C stops working on a serve() host.
                 raise
             except gevent.GreenletExit:
-                # A kill aimed at this loop, not a bad request. kill() blocks by
-                # default, so answering it with an error reply and carrying on
-                # leaves the stopper waiting on a greenlet that no longer means
-                # to exit. Same precedent as _invoke below.
+                # A kill aimed at this loop, not a bad request: answering it
+                # would leave a blocking kill() waiting forever.
                 raise
-            # BaseException otherwise: unpickling runs client code, and a reduce
-            # callable raising SystemExit here would end the worker — every
-            # client of it, not just the one that sent the request.
+            # BaseException otherwise: unpickling runs client code, and a
+            # SystemExit here would end the worker for every client.
             except BaseException as e:
                 send(identity, req_id, False, _malformed(e))
                 continue
             try:
                 handlers.spawn(handle, identity, req_id, method, args, kwargs, deadline)
             except (KeyboardInterrupt, gevent.GreenletExit):
-                # The operator's, and a kill aimed at this loop: both stop the
-                # worker, not the request.
                 raise
             except BaseException as e:
-                # One request's failure, not the worker's: a spawn the hub
-                # refuses used to unwind this loop and close the transport —
-                # under serve() a host every attached process shares. Same
-                # boundary as ProcessBridge._serve.
+                # One request's failure, not the worker's: a refused spawn must
+                # not end the loop of a serve() host.
                 send(identity, req_id, False, _internal.wrap_exception(e, traceback.format_exc()))
 
     transport = _internal.ZmqTransport.open(
@@ -306,32 +250,22 @@ def gevent_worker(cfg: WorkerConfig, patch_kwargs: dict):
             if sock.poll(500) and not _drain():
                 break
     finally:
-        # One nest, so the transport release is what every path ends at: an
-        # enclosing gevent.Timeout, or a host killing the greenlet it ran
-        # serve() in, lands in the join below — and under serve() no process
-        # exit follows to reclaim what that skips.
+        # Nested so the transport is released on every path: under serve() an
+        # enclosing Timeout or kill can land in the join, and no exit follows.
         try:
             handlers.join(timeout=_HANDLER_DRAIN_GRACE)
         finally:
-            # Before the kill, so a wake the kill batch cannot outrun reads it.
-            stopping = True
-            # Then stop whatever is left. A spawned child exits right after this
-            # and takes its stragglers with it, but serve() runs this loop in a
-            # process that survives it: a handler still running there holds the
-            # old client and goes on producing side effects for a host that has
-            # already moved on. Same shape as ProcessBridge._serve.
-            # Blocking, briefly: kill() only SCHEDULES the GreenletExit, so
-            # closing the client in the next statement ran the client's close()
-            # while a handler was still unwinding through its own finally — with
-            # the object being closed. One second, measured not to raise on
-            # expiry, and in a try so a straggler that ignores the kill cannot
-            # cost the transport.
+            stopping = True  # before the kill — see its definition
+            # Kill the stragglers: under serve() the process survives, and a
+            # handler left running keeps calling the old client. Blocking (kill
+            # only schedules the GreenletExit) so the client is not closed under
+            # an unwinding handler; 1s, which does not raise on expiry.
             try:
                 handlers.kill(block=True, timeout=1)
             finally:
                 try:
-                    # A client's own expiring gevent.Timeout is not safe_close's
-                    # to swallow. It is ours not to leak the transport over.
+                    # safe_close lets a gevent.Timeout through; the transport
+                    # closes regardless.
                     safe_close(client)
                 finally:
                     transport.close()
@@ -356,26 +290,15 @@ def asyncio_worker(cfg: WorkerConfig):
     tasks: set[asyncio.Task] = set()
 
     async def off_loop(call):
-        """Run one user callable without wedging the loop thread.
+        """Run one user callable without blocking the loop every call shares.
 
-        Every call in flight shares that thread — under serve(), so does every
-        attached process — so a synchronous hook that blocks it stops all of
-        them, their deadlines included. Awaited if it is a coroutine function,
-        otherwise run on the default executor; and awaited again if what came
-        back is itself awaitable, since a sync wrapper around an ``async def``
-        (what a decorator written for sync code leaves behind) is not a
-        coroutine function but returns a coroutine.
-
-        The executor thread is not ours to stop. Expiring the deadline cancels
-        only the awaiting task: the thread runs to completion, so its side
-        effects can land after the caller was told it timed out, and the slot it
-        gave back on the way out lets a second call into a client the first has
-        not finished with. Bounding that would take an executor of our own to
-        join, which is a cost every correct client would pay for the incorrect
-        ones; ``max_concurrency`` bounds awaiting handlers here, and a client
-        whose sync methods must not overlap needs its own lock. The gevent
-        worker has no such gap — kill() lands inside client code at its next
-        switch.
+        Coroutine functions are awaited; anything else runs on the default
+        executor, and an awaitable result (a sync wrapper around ``async def``)
+        is awaited too. Limit: a deadline cancels only the await. The executor
+        thread runs on, so side effects can land after the timeout and the freed
+        slot lets a second call overlap it; a client whose sync methods must not
+        overlap needs its own lock. (A joinable executor of our own would tax
+        every correct client for the incorrect ones.)
         """
         if inspect.iscoroutinefunction(call):
             return await call()
@@ -383,11 +306,7 @@ def asyncio_worker(cfg: WorkerConfig):
         return await result if inspect.isawaitable(result) else result
 
     async def _dispose(c):
-        """Best-effort client close; awaits an async close.
-
-        SystemExit as well, for safe_close's reason. KeyboardInterrupt is the
-        operator's and is not in the list.
-        """
+        """Best-effort client close, async or not; SystemExit too, as in safe_close."""
         try:
             if (close := getattr(c, "close", None)) is not None:
                 await off_loop(close)
@@ -397,34 +316,19 @@ def asyncio_worker(cfg: WorkerConfig):
     async def _build():
         """Construct and connect the one client this worker serves.
 
-        Never cancelled while the worker runs, so nothing it builds is ever
-        abandoned: a caller's deadline gives up its own wait through the shield
-        in :func:`get_client`, not this. The worker owns initialisation, not the
-        call that happened to arrive first — a caller losing interest does not
-        make the client it was waiting for invalid, and a late but successful
-        one is the client every later call wants.
-
-        The only client this closes is one whose own ``connect()`` failed, and
-        it closes it after connect has RETURNED: ``off_loop`` runs a synchronous
-        connect on an executor thread that cancellation cannot stop, so closing
-        earlier could precede the acquisition it meant to release.
-
-        The cost, alongside the ones ``off_loop`` names: an initialisation that
-        hangs is no longer abandoned for a later call to retry — every caller
-        times out on the same build.
+        Never cancelled while the worker runs: a caller's deadline abandons only
+        its own wait (the shield in get_client), and a late client is still the
+        one later calls want. Cost: a hung build times out every caller instead
+        of being retried. A client is closed only after its failed connect has
+        returned, since an executor connect cannot be stopped.
         """
         try:
             return await _build_once()
         except KeyboardInterrupt:
-            raise  # the operator's — see gevent_worker._invoke
+            raise
         except SystemExit as exc:
-            # Raised inside a task, this is re-raised into the event loop
-            # by Task.__step and unwind asyncio.run — killing the worker, and
-            # under serve() every attached client with it. A client library
-            # calling sys.exit(2) over its own bad configuration is that
-            # client's failure, not the host's, so it becomes a reply like any
-            # other. handle() already does this for the call itself; the build
-            # is a task of its own and had no such boundary.
+            # SystemExit in a task unwinds asyncio.run, ending the worker for
+            # every client; a client's sys.exit() is a failed build, sent as a reply.
             raise _internal.wrap_exception(exc, traceback.format_exc()) from None
 
     async def _build_once():
@@ -433,42 +337,33 @@ def asyncio_worker(cfg: WorkerConfig):
             if (connect := getattr(c, "connect", None)) is not None:
                 await off_loop(connect)
         except asyncio.CancelledError:
-            # Cancelled from outside — teardown, once the join below gives up —
-            # rather than a connect that failed. off_loop runs a synchronous
-            # connect where cancellation does not reach, so closing here could
-            # precede the acquisition it means to release, and nothing detached
-            # would run instead: the loop is on its way out. The client such a
-            # connect goes on to open is lost, which is the cost off_loop
-            # already names. A CancelledError merely LEAKED by client code is
-            # not this: no cancellation was requested of us, so it falls
-            # through to the failed-connect path below.
+            # Cancelled by teardown: no close, since an executor connect may
+            # still be acquiring what it would release; that client is lost. A
+            # CancelledError merely leaked by client code is a failed connect.
             task = asyncio.current_task()
             if task is None or task.cancelling():
                 raise
             try:
                 await _dispose(c)
             except KeyboardInterrupt:
-                raise  # the operator's — everything else stays the rollback's
+                raise
             except BaseException:  # noqa: BLE001
                 pass
             raise
         except BaseException:
-            # The initialisation failure is what the caller is owed; a close
-            # that fails on top of it must not take its place.
+            # The build failure is the answer; a failing close must not replace it.
             try:
                 await _dispose(c)
             except KeyboardInterrupt:
-                raise  # the operator's
+                raise
             except BaseException:  # noqa: BLE001
                 pass
             raise
         return c
 
     def _forget_failure(done: Any) -> None:
-        """Let the next call retry a build that failed.
-
-        Identity-guarded so an older completion can never clear a newer build.
-        """
+        """Let the next call retry a failed build. Identity-guarded, so an older
+        completion never clears a newer build."""
         nonlocal build
         if build is done and (done.cancelled() or done.exception() is not None):
             build = None
@@ -476,10 +371,8 @@ def asyncio_worker(cfg: WorkerConfig):
     async def get_client():
         """The one client, built once and shared.
 
-        No lock: asyncio cannot suspend between the test below and the
-        assignment that follows it, so two calls in the same tick cannot both
-        start a build — and an eager task factory only means the build may
-        already be finished when it is assigned.
+        No lock: nothing can suspend between the test and the assignment (an
+        eager task factory only means the build may already be done).
         """
         nonlocal build
         if build is None:
@@ -487,8 +380,7 @@ def asyncio_worker(cfg: WorkerConfig):
             tasks.add(build)
             build.add_done_callback(tasks.discard)
             build.add_done_callback(_forget_failure)
-        # Shielded: an expiring deadline gives up its own wait. It does not
-        # cancel the build that every other call is waiting for.
+        # Shielded: a deadline abandons this wait, not the shared build.
         return await asyncio.shield(build)
 
     async def send(sock, identity: bytes, req_id: bytes, ok: bool, data: Any):
@@ -514,12 +406,8 @@ def asyncio_worker(cfg: WorkerConfig):
         ok, result = False, None
         tm = None
         try:
-            # The deadline bounds the slot wait as well as the call. A client
-            # that swallows its cancellation keeps its slot for good (as
-            # unbeatable here as in the gevent worker), but a handler blocked
-            # on an unbounded acquire is worse than slow: it never sends the
-            # TimeoutError its caller is owed, and the queued tasks sit on
-            # their payloads until the process restarts.
+            # The deadline bounds the slot wait too: a handler parked on an
+            # unbounded acquire never sends the TimeoutError its caller is owed.
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError
@@ -528,9 +416,8 @@ def asyncio_worker(cfg: WorkerConfig):
                     result = await _call(method, args, kwargs)
                     ok = True
         except TimeoutError as e:
-            # A client-raised TimeoutError is indistinguishable by type from
-            # our deadline (asyncio.TimeoutError IS TimeoutError since 3.10);
-            # tm.expired() tells them apart so the client's message survives.
+            # tm.expired() tells our deadline from a client-raised TimeoutError,
+            # so the client's message survives.
             if tm is not None and not tm.expired():
                 result = _internal.wrap_exception(e, traceback.format_exc())
             else:
@@ -538,14 +425,11 @@ def asyncio_worker(cfg: WorkerConfig):
         except Exception as e:
             result = _internal.wrap_exception(e, traceback.format_exc())
         except KeyboardInterrupt:
-            raise  # the operator's — see gevent_worker._invoke
+            raise
         except asyncio.CancelledError as e:
-            # Cancellation aimed at *this* task (loop shutdown) must stay
-            # cancelled and send nothing. A CancelledError merely leaked by
-            # client code — an inner cancelled await escaping the method —
-            # leaves no cancellation request here, so it is an ordinary
-            # failed call; letting it kill this task would send no reply at
-            # all and strand the caller until its own grace period.
+            # Ours (loop shutdown) only if this task has a cancellation request;
+            # a CancelledError leaked by client code is a failed call and still
+            # gets a reply.
             task = asyncio.current_task()
             if task is None or task.cancelling():
                 raise
@@ -560,9 +444,7 @@ def asyncio_worker(cfg: WorkerConfig):
         )
         sock = transport.sock
         try:
-            # Inside the try: a poller that fails to build or register would
-            # otherwise leave the transport it was for open, on a serve() host
-            # that survives the failure.
+            # Inside the try, so a failing poller still releases the transport.
             poller = zmq.asyncio.Poller()
             poller.register(sock, zmq.POLLIN)
             while True:
@@ -577,7 +459,7 @@ def asyncio_worker(cfg: WorkerConfig):
                 try:
                     method, args, kwargs, deadline = _internal.SmartPickle.loads(payload)
                 except KeyboardInterrupt:
-                    raise  # the operator's — see the gevent worker's _drain
+                    raise
                 except BaseException as e:  # see the gevent worker's _drain
                     await send(sock, identity, req_id, False, _malformed(e))
                     continue
@@ -585,15 +467,11 @@ def asyncio_worker(cfg: WorkerConfig):
                 try:
                     task = asyncio.create_task(coro)
                 except (KeyboardInterrupt, asyncio.CancelledError):
-                    # The operator's, and a cancellation aimed at this loop:
-                    # both stop the worker, not the request.
                     coro.close()
                     raise
                 except BaseException as e:
-                    # One request's failure, not the worker's — an installed
-                    # task factory can refuse. Closed, or the never-started
-                    # coroutine warns at collection; then answered, same
-                    # boundary as the gevent worker's _drain.
+                    # A task factory can refuse: one request's failure. Closed so
+                    # the never-started coroutine does not warn.
                     coro.close()
                     await send(
                         sock, identity, req_id, False,
@@ -603,65 +481,41 @@ def asyncio_worker(cfg: WorkerConfig):
                 tasks.add(task)
                 task.add_done_callback(tasks.discard)
 
-            # Drained in a loop, not one snapshot: asyncio.wait fixes its set
-            # at the call, and finishing tasks make more.
-            # A grace, not a bound on returning: asyncio.run
-            # cancels whatever is left and then waits for it with no timeout of
-            # its own, so a handler that swallows its cancellation holds serve()
-            # open for as long as it likes — the same cooperative limit off_loop
-            # names for executor work, and unfixable in-process. A spawned
-            # worker has the bound its parent's terminate/kill gives it.
+            # Looped: asyncio.wait fixes its set, and finishing tasks make more.
+            # A grace, not a bound: asyncio.run then cancels the rest and waits
+            # unbounded, so a handler swallowing its cancellation holds serve()
+            # open (unfixable in-process; a spawned worker gets its parent's kill).
             drain_until = time.monotonic() + _HANDLER_DRAIN_GRACE
             while tasks and (remaining := drain_until - time.monotonic()) > 0:
                 await asyncio.wait(set(tasks), timeout=remaining)
         finally:
             try:
-                # Waited for, not inspected: off_loop's executor work does not
-                # stop when its await is cancelled, so letting asyncio.run
-                # cancel a pending build would lose the client its thread goes
-                # on to return, or begin closing one whose connect is still
-                # running.
-                #
-                # Bounded, and this one really is a bound: the build is never
-                # cancelled, so an ordinary async factory waiting on a network
-                # that never arrives is not the swallow-your-cancellation case
-                # above — nothing would ever end it, and serve() would never
-                # return. A second grace beyond the drain's, after which the client
-                # such a build may still produce is lost, which is the same cost
-                # off_loop already names for work it cannot stop.
+                # The build is waited for, not left to asyncio.run's cancel: its
+                # executor work runs on regardless, so cancelling loses the
+                # client or closes one mid-connect. Bounded, since the build is
+                # never cancelled and a hung one would hold serve() forever.
                 pending = build
                 if pending is not None:
-                    # Handlers are cancelled BEFORE the build wait, not after:
-                    # a handler parked on the shield had its wake registered
-                    # when it first awaited — before the wait below registers
-                    # its own — so when the build completes, that handler
-                    # resumes AHEAD of us, and off_loop SUBMITS its call to
-                    # the executor before the await where a later cancel
-                    # could land. Measured: it runs the very call the
-                    # shutdown exists to prevent, into an object the dispose
-                    # below is about to close. Cancelled here, the pending
-                    # wake delivers CancelledError instead of the client, and
-                    # the build itself — never in this set once discarded —
-                    # runs on to be disposed.
+                    # Handlers are cancelled BEFORE the build wait: one parked on
+                    # the shield registered its wake first, so on completion it
+                    # resumes ahead of us and submits its call to the executor,
+                    # into a client about to be disposed. The build itself is
+                    # discarded from ``tasks`` and runs on.
                     tasks.discard(pending)
                     while tasks:
-                        # Nothing runs between pops — done-callbacks only
-                        # fire at the next await.
+                        # Done-callbacks fire only at the next await.
                         tasks.pop().cancel()
                     if not pending.done():
-                        # wait(), not await: it neither cancels nor raises —
-                        # and while it parks, the cancelled handlers get the
-                        # loop to unwind through their own finallys.
+                        # wait(), not await: neither cancels nor raises, and the
+                        # cancelled handlers unwind meanwhile.
                         await asyncio.wait({pending}, timeout=_BUILD_DRAIN_GRACE)
                     if (
                         pending.done()
                         and not pending.cancelled()
                         and pending.exception() is None
                     ):
-                        # _dispose suppresses Exception only, and an async
-                        # close() that leaks a CancelledError is not an
-                        # Exception — see the gevent worker's teardown for why
-                        # the transport goes either way.
+                        # _dispose lets a leaked CancelledError through; the
+                        # transport closes regardless.
                         await _dispose(pending.result())
             finally:
                 transport.close()

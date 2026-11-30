@@ -16,23 +16,18 @@ log = logging.getLogger(__name__)
 class WaitTimeout(TimeoutError):
     """get() timed out waiting for a result.
 
-    Distinct type so callers can tell a wait-timeout apart from a stored
-    exception that happens to be a TimeoutError (gevent's AsyncResult makes
-    the same distinction via gevent.Timeout).
+    Distinct from a stored exception that happens to be a TimeoutError.
     """
 
 
 class AsyncResult:
     """Thread-safe result container compatible with gevent.event.AsyncResult.
 
-    The FIELDS are the truth; the event is only the fast path. get_original
-    returns the original Event class, but its instances still build their
-    Condition and Lock from the patched threading module — so its cross-thread
-    wake is reliable only when the setter is a main-hub greenlet. A setter
-    with no greenlet — _schedule's refusal path runs in a loop callback — gets
-    its store in but may lose the wake: measured, a threadpool setter
-    completed ``set()`` and the waiter still timed out. The sliced wait in
-    :meth:`get` is what reads a completion whose wake was lost.
+    The FIELDS are the truth; the event is only the fast path. The original
+    Event class still builds a patched Condition and Lock, so its cross-thread
+    wake is reliable only from a main-hub greenlet; any other setter (a loop
+    callback, a threadpool) may land its store yet lose the wake. The sliced
+    wait in :meth:`get` reads such a completion.
     """
 
     __slots__ = ("_event", "_ok", "_value")
@@ -42,8 +37,7 @@ class AsyncResult:
         self._ok = self._value = None
 
     def set(self, value):
-        # Value before flag: the waiter breaks on the flag, and the tuple
-        # assignment stores left to right.
+        # Value before flag (tuple stores go left to right): waiters break on it.
         self._value, self._ok = value, True
         self._event.set()
 
@@ -71,22 +65,12 @@ _main_hub: Any = None
 def _schedule(func: Callable, fail: Callable[[BaseException], None]) -> None:
     """Spawn ``func`` as a greenlet on the main hub from any thread.
 
-    ``run_callback_threadsafe`` wakes the main hub's loop via its async
-    watcher (thread-safe). The callback only spawns a greenlet — ``func``
-    itself may block / switch, which a raw loop callback cannot.
-
-    The spawn itself can refuse — allocation, a hub in teardown — and the
-    refusal surfaces inside the loop callback, where the hub's error handler
-    is the only audience. *fail* carries it back to whoever scheduled this:
-    for :func:`run_on_main_hub` that waiter is usually on an unbounded
-    ``get()``, and a spawn lost silently wedged it for good.
-
-    *fail* is called right here in the callback, where its event wake may be
-    forbidden: completing the result acquires an event lock a foreign-thread
-    waiter leaves contended, and a loop callback may not block. The STORE
-    lands before the wake is attempted, and :meth:`AsyncResult.get`'s sliced
-    wait reads it — so the wake is best-effort, and only its own failure is
-    suppressed.
+    The loop callback only spawns: ``func`` may block or switch, which a raw
+    callback cannot. A refused spawn (allocation, hub teardown) goes to *fail*,
+    or a waiter on an unbounded ``get()`` would wedge for good. *fail* runs in
+    the callback, which may not block on the event lock a foreign waiter holds;
+    its store lands first and :meth:`AsyncResult.get` reads it, so only the
+    wake's failure is suppressed.
     """
 
     def wake_lost(e: BaseException) -> None:
@@ -99,8 +83,6 @@ def _schedule(func: Callable, fail: Callable[[BaseException], None]) -> None:
         try:
             gevent.spawn(func)
         except KeyboardInterrupt as e:
-            # The operator's, landing in the callback itself. Told to the
-            # waiter AND passed on, for runner's reason below.
             wake_lost(e)
             raise
         except BaseException as e:  # noqa: BLE001
@@ -112,10 +94,8 @@ def _schedule(func: Callable, fail: Callable[[BaseException], None]) -> None:
 def ensure_hub_started() -> None:
     """Capture the main hub for cross-thread marshaling. Thread-safe.
 
-    Must be called from the main thread on first invocation so that the
-    captured hub is the default (main) event loop. ProcessProxy.__init__
-    calls this, ensuring correct ownership when the proxy is created on
-    the main thread.
+    The first call must come from the main thread, so the captured hub is the
+    default (main) event loop.
     """
     global _main_hub
     if _main_hub is not None or _closed:
@@ -174,19 +154,13 @@ def run_on_main_hub(func: Callable, timeout: float | None = None) -> Any:
         try:
             ar.set(func())
         except KeyboardInterrupt as e:
-            # Told to the waiter AND passed on. Relaying alone is not enough:
-            # the waiter is usually a native thread, and an uncaught
-            # KeyboardInterrupt there kills only that thread while the host
-            # carries on. Raised here it reaches the hub, and gevent forwards it
-            # to the main greenlet, which is what the operator asked for.
+            # Relayed AND raised: in the waiter's native thread it would end
+            # only that thread; raised here, gevent forwards it to main.
             ar.set_exception(e)
             raise
         except BaseException as e:
-            # BaseException too: a GreenletExit (the hub killing this greenlet)
-            # or a SystemExit would otherwise complete the result neither way,
-            # and the caller — usually on the default unbounded wait — would
-            # block forever. Re-raised in the calling thread, it is at least
-            # visible where someone can act on it.
+            # BaseException too (GreenletExit, SystemExit), or the caller on
+            # an unbounded wait blocks forever.
             ar.set_exception(e)
 
     _schedule(runner, ar.set_exception)
@@ -206,18 +180,11 @@ def spawn_on_main_hub(func: Callable, *args, **kwargs) -> None:
         except gevent.GreenletExit:
             raise
         except KeyboardInterrupt:
-            # The operator's. Measured: a real SIGINT is raised in whatever
-            # greenlet is running on the main OS thread, so it lands here rather
-            # than in the main greenlet.
             raise
         except BaseException:
-            # The boundary run_on_main_hub gets from its AsyncResult, which
-            # fire-and-forget work has nowhere to record. gevent forwards a
-            # greenlet's SystemExit or KeyboardInterrupt to the main one, which
-            # ends the process — and the caller that scheduled this is on
-            # another thread entirely, with nothing waiting on the outcome.
+            # Nowhere to record it, and gevent would forward a SystemExit to
+            # the main greenlet, ending the process.
             log.exception("spawn_on_main_hub task failed")
 
-    # Fire-and-forget has no waiter to tell, so a refused spawn is only logged
-    # — but logged HERE, not left to the hub's stderr handler.
+    # No waiter to tell: a refused spawn is logged here, not left to stderr.
     _schedule(runner, lambda e: log.error(f"task was never spawned: {e!r}"))

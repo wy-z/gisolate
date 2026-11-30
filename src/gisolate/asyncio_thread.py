@@ -132,9 +132,8 @@ def _close(loop, torn: set, crossings: dict) -> None:
             asyncio.wait({closing}, timeout=max(0, deadline - time.monotonic()))
         )
         closing.cancel()
-        _drain(
-            loop, deadline, torn, crossings
-        )  # a close may have spawned tasks of its own
+        # A close may have spawned tasks of its own.
+        _drain(loop, deadline, torn, crossings)
         # An unpatched process may have used the default executor; its
         # threads must not outlive stop() — within reason.
         loop.run_until_complete(
@@ -155,11 +154,10 @@ def _drain(loop, deadline: float, torn: set, crossings: dict) -> None:
         left := deadline - time.monotonic()
     ) > 0:
         for task in tasks:
-            # One already being cancelled keeps its own reason and its
-            # cleanup. One awaiting a to_gevent is ended by the crossing's
-            # kill: its hub runs that or the greenlet's own end first, and
-            # the task reads whichever it was — cancelled here, an answer
-            # already on its way would be replaced with ours.
+            # Skipped: one already being cancelled keeps its reason and
+            # cleanup; one awaiting a to_gevent is ended by the crossing's kill
+            # (or the greenlet's own end, whichever its hub runs first) —
+            # cancelled here, an answer already on its way would be replaced.
             if task in crossings or task.cancelling() or task in torn:
                 continue
             task.cancel()
@@ -179,9 +177,7 @@ def _wait(result: gevent.event.AsyncResult, timeout: float | None) -> Any:
     """Wait on a result another thread will set, without the hub giving up.
 
     A hub with no watchers left raises ``LoopExit`` rather than wait for a
-    wake it cannot see coming; the ref'd async watcher is what tells it one
-    is. (A server's listening socket does the same, which is why this never
-    shows up under gunicorn.)
+    wake it cannot see coming; the ref'd async watcher tells it one is coming.
     """
     keep = gevent.get_hub().loop.async_()
     keep.start(lambda: None)
@@ -243,10 +239,8 @@ class AsyncioThread:
         try:
             _wait(started, self._start_timeout)
         except BaseException:
-            # Leaving — timed out, or killed. Close the door: still coming
-            # up, the loop arrives, finds STOPPING and leaves; already
-            # RUNNING with its word not yet through to this hub, it is told
-            # to stop, or it runs unowned.
+            # Timed out or killed: a loop still coming up finds STOPPING and
+            # leaves; one already RUNNING is told to stop, or it runs unowned.
             with self._lock:
                 if self._state is RUNNING:
                     self._loop.call_soon_threadsafe(self._stop_loop)
@@ -333,17 +327,12 @@ class AsyncioThread:
             self._closing = True
             with self._lock:
                 self._state = STOPPING  # no new calls; done() answers LoopStopped
-            # Every greenlet a to_gevent is awaiting is killed now, on its
-            # hub — the teardown cancels no task awaiting one: the kill, or
-            # the greenlet's own end, whichever its hub runs first, is what
-            # that task reads.
+            # Kill every greenlet a to_gevent awaits, on its hub — see _drain.
             for hub, kill in list(self._crossings.values()):
                 _schedule_on_hub(hub, kill, _TeardownExit)
-            # Teardown BEFORE anyone is told the loop is gone: a crossing it
-            # ends queues a kill on its caller's hub, and the caller — a
-            # one-shot native thread, say — takes that hub with it the moment
-            # it has its answer. Each caller's answer follows its kill, in the
-            # same queue.
+            # Teardown BEFORE anyone is told the loop is gone: each caller's
+            # answer must queue after its kill on the same hub, which a
+            # one-shot caller thread takes with it once answered.
             if self._loop is not None:
                 _close(self._loop, self._torn, self._crossings)
             self._crossings.clear()  # what a crossing's own end did not pop: abandoned
@@ -362,9 +351,7 @@ class AsyncioThread:
             # it returns at once; one that got in before waits here for it.
             with self._lock:
                 self._state = DEAD
-                self._hub = self._loop = (
-                    None  # nothing keeps the starter's hub, or the loop
-                )
+                self._hub = self._loop = None  # drop the starter's hub and the loop
                 stopped, self._stopped = self._stopped, []
             for hub, exited in stopped:  # each stop() on its own hub
                 _schedule_on_hub(hub, exited.set)
@@ -548,19 +535,15 @@ class AsyncioThread:
 
         _schedule_on_hub(hub, spawn)
         self._crossings[task] = (hub, kill)
-        if (
-            self._closing
-        ):  # entered from a cleanup the teardown is running: ended at once
+        if self._closing:  # entered from a teardown cleanup: ended at once
             _schedule_on_hub(hub, kill, _TeardownExit)
         try:
             return await fut
         except asyncio.CancelledError:
             _schedule_on_hub(hub, kill)
-            # Stay for the greenlet's end — its cleanup may yield — so the
-            # caller, whose hub it lives on, is still there for it: the caller
-            # leaves only once this task has unwound. A further cancellation
-            # (a teardown's) changes nothing about that; the grace bounds the
-            # stay, for a hub that no longer spins.
+            # Stay for the greenlet's end (its cleanup may yield), so the
+            # caller whose hub it lives on leaves only once this task unwound.
+            # A further cancellation changes nothing; the grace bounds the stay.
             deadline = loop.time() + _UNWIND_GRACE
             while not ended.done():
                 try:

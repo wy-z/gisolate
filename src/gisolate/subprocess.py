@@ -17,11 +17,8 @@ def _worker(conn: Any, fn: Callable, fn_args: tuple, fn_kwargs: dict) -> None:
     """Worker entry point for run_in_subprocess."""
     try:
         conn.send_bytes(_internal.SmartPickle.dumps(("ok", fn(*fn_args, **fn_kwargs))))
-    # BaseException, because a target's own expiring gevent.Timeout is one and
-    # the caller is owed it: uncaught, the child dies with nothing sent and the
-    # error becomes "Subprocess exited with code 1". Nothing kills this
-    # greenlet — the process is one-shot and a terminate arrives as a signal —
-    # so there is no cancellation here to swallow.
+    # BaseException: a target's own expiring gevent.Timeout is one, and the
+    # caller is owed it. The process is one-shot: no cancellation to swallow.
     except BaseException as e:
         import traceback
 
@@ -60,24 +57,14 @@ def run_in_subprocess(
         Exception: Any exception raised by target function.
     """
     mp = mp_context or proxy.get_default_mp_context()
-    # Stamped before the spawn, not after: under spawn, Process.start() pickles
-    # the target and its arguments inline, which for a large argument is real
-    # time the caller's budget was not being charged for. It does not BOUND
-    # start() — that is synchronous and has no interruption point — but a call
-    # that overran while starting now reports the timeout instead of returning
-    # late as though nothing had happened.
+    # Before the spawn: start() pickles the arguments inline, and that time is
+    # charged to the budget (not bounded by it — start() is synchronous).
     deadline = time.monotonic() + timeout
 
-    # Both function objects are built before anything they clean up or read
-    # exists: a def is an allocation, and building cleanup after the pipe and
-    # the Process meant the refusal stranded both outside every cleanup path.
-    # The names they close over are read when they RUN, which is after the
-    # acquisitions below bind them.
+    # Defined before the acquisitions (a def allocates), so a refusal can't
+    # strand them; the closures read the names when they run.
     def cleanup():
-        # Every step guarded separately, the shape _cleanup_process has: this
-        # runs detached, and any one step raising — terminate() racing the
-        # child's own exit, a close on a broken pipe — used to skip the
-        # escalation after it and the bookkeeping below.
+        # Each step guarded separately, as in proxy's _cleanup_process.
         try:
             try:
                 parent_conn.close()
@@ -87,9 +74,6 @@ def run_in_subprocess(
                 child_conn.close()
             except Exception:
                 pass
-            # Exception, not just OSError: a custom mp_context — which is
-            # supported — can raise anything from these, and each failure's
-            # answer is the escalation after it, not the skip.
             if not proxy._proc_exited(proc):
                 try:
                     proc.terminate()
@@ -109,29 +93,17 @@ def run_in_subprocess(
                 except Exception:
                     pass
         finally:
-            # join() cannot drop a child whose reap was stolen, so without this
-            # each call leaves its Process and two descriptors behind — see the
-            # helper.
             proxy._forget_reaped(proc)
 
     def try_recv() -> Any:
         if not parent_conn.poll(0):
             return _EMPTY
         try:
-            # On the hub's threadpool, because poll(0) promises a byte and not
-            # a whole frame: recv_bytes then blocks until the last one arrives,
-            # on the pipe's blocking fds. Measured at roughly 1.5ms per MB — a
-            # 512MB result stopped every greenlet in this process for 773ms,
-            # and took the timeout below with it, which is the one thing a
-            # module named for gevent-safe polling must not do. The deserialize
-            # that follows is CPU and has no such excuse.
-            #
-            # Under our own deadline, because apply() has none of its own: it
-            # waits on an untimed semaphore for a pool slot, so a threadpool
-            # saturated by somebody else's blocking work would hold the promise
-            # below open forever. Raised as the TimeoutError this function
-            # documents, so the caller sees one answer either way. ``deadline``
-            # is read at call time on purpose: the final grace read rebinds it.
+            # On the threadpool: poll(0) promises a byte, not a frame, and
+            # recv_bytes on the blocking fds would stall every greenlet until
+            # the rest arrives (~1.5ms/MB). Under our deadline, since apply()
+            # waits untimed for a pool slot. ``deadline`` is read at call time:
+            # the final grace read rebinds it.
             with gevent.Timeout(
                 max(deadline - time.monotonic(), 0.0),
                 TimeoutError(f"Subprocess timed out after {timeout}s"),
@@ -142,15 +114,10 @@ def run_in_subprocess(
         try:
             msg = _internal.SmartPickle.loads(raw)
         except KeyboardInterrupt:
-            # The operator's, landing while a legitimate result is rebuilt.
             raise
         except BaseException as e:
-            # The child serialized it; THIS process reconstructs it, running the
-            # target's own code — a __setstate__, a reduce callable. Unguarded,
-            # a SystemExit from there came out of run_in_subprocess raw, past
-            # every ordinary `except Exception` the caller has. `from None`
-            # because the cause is that same object, and rendering it would run
-            # its __str__ in whatever prints the traceback.
+            # Unpickling runs the target's code here; a SystemExit from it must
+            # not escape raw. `from None`: rendering e would run its __str__.
             log.warning("Failed to deserialize subprocess result", exc_info=True)
             raise _internal.ProcessError(
                 f"Bad result: {type(e).__name__}"
@@ -177,44 +144,32 @@ def run_in_subprocess(
         with _internal.suppress_main_reimport():
             proc.start()
     except BaseException:
-        # start() raises on its own — an unpicklable target under spawn is the
-        # usual way — and the cleanup below never runs, so both ends of the pipe
-        # stay open for as long as the caller keeps the traceback. Repeat that
-        # and the process runs out of descriptors.
+        # start() can fail (an unpicklable target under spawn), and the cleanup
+        # below never runs: close both ends here.
         try:
             parent_conn.close()
         finally:
             child_conn.close()
         raise
     try:
-        # Inside the try: this close failing must still reach the cleanup —
-        # which closes it again, idempotently, alongside everything else.
+        # Inside the try, so a failing close still reaches the cleanup.
         child_conn.close()
         while time.monotonic() < deadline:
             if (result := try_recv()) is not _EMPTY:
                 return result
-            # Sentinel, not is_alive(): under a stolen reap (proxy._proc_exited)
-            # a crashed target burns the whole timeout — an hour by default —
-            # and surfaces as TimeoutError instead of its real exit.
+            # Sentinel, not is_alive(): a stolen reap would hide a crash until
+            # the timeout.
             if proxy._proc_exited(proc):
                 if (result := try_recv()) is not _EMPTY:
                     return result
                 raise RuntimeError(f"Subprocess exited with code {proc.exitcode}")
-            # Capped by what is left: a poll_interval larger than the timeout
-            # would sleep past the deadline and then report a timeout for a
-            # result that had already arrived.
+            # Capped, so we never sleep past the deadline.
             gevent.sleep(min(poll_interval, max(deadline - time.monotonic(), 0.0)))
-        # One last look before giving up: the result may have landed during the
-        # final sleep, and reporting a timeout for a value already in the pipe
-        # is a lie. A second of grace for reading it, which is what bounds the
-        # overshoot — the read itself is what the deadline could not cover.
+        # One last look: the result may have landed during the final sleep. A
+        # second of grace bounds the read itself.
         deadline = time.monotonic() + 1.0
         if (result := try_recv()) is not _EMPTY:
             return result
         raise TimeoutError(f"Subprocess timed out after {timeout}s")
     finally:
-        # On its own greenlet: proc.join() is a switch point, so an enclosing
-        # gevent.Timeout landing between terminate() and kill() would leave a
-        # child that ignored SIGTERM running, reachable only through the
-        # multiprocessing state this frame is about to drop.
         proxy._detached(cleanup)
