@@ -502,19 +502,25 @@ def slow_marking_build(path, seconds=1.0):
 
 class NeverConnects:
     """Async client whose connect() waits on something that never arrives —
-    ordinary, cancellable, and never cancelled, because the build is shielded."""
+    ordinary, cancellable, and never cancelled, because the build is shielded.
+    Entering connect() is visible from another process."""
+
+    def __init__(self, path):
+        self.path = path
 
     async def connect(self):
         import asyncio
 
+        with open(self.path, "a") as f:
+            f.write("connecting\n")
         await asyncio.Event().wait()
 
     def ping(self):
         return "pong"
 
 
-def never_connects_factory():
-    return NeverConnects()
+def never_connects_factory(path):
+    return NeverConnects(path)
 
 
 class LateConnect:

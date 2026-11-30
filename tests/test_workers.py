@@ -331,66 +331,6 @@ class TestStragglingHandlers:
                 os.unlink(addr.removeprefix("ipc://"))
 
 
-class TestAsyncioWorkerReturns:
-    def test_a_build_that_never_finishes_does_not_hold_the_worker(self, monkeypatch):
-        """The build is shielded, so it is never cancelled — an ordinary async
-        connect() waiting on something that never arrives is not the
-        swallow-your-cancellation case, and an unbounded teardown join means
-        serve() never returns at all. A spawned child hides this: its parent
-        terminates it either way."""
-        import tempfile
-        import uuid
-
-        import dill
-        import gevent
-        import gevent.monkey
-        import zmq.green
-
-        from gisolate._workers import WorkerConfig, asyncio_worker
-
-        from .helpers import never_connects_factory
-
-        monkeypatch.setattr(_workers, "_HANDLER_DRAIN_GRACE", 0.5)
-        monkeypatch.setattr(_workers, "_BUILD_DRAIN_GRACE", 0.5)
-        Thread = gevent.monkey.get_original("threading", "Thread")
-        addr = f"ipc://{tempfile.gettempdir()}/gi-async-{uuid.uuid4().hex[:8]}.sock"
-        worker = Thread(
-            target=asyncio_worker,
-            args=(
-                WorkerConfig(
-                    ipc_addr=addr, factory_bytes=dill.dumps(never_connects_factory)
-                ),
-            ),
-            daemon=True,
-        )
-        worker.start()
-        ctx = zmq.green.Context()
-        client = ctx.socket(zmq.DEALER)
-        try:
-            for _ in range(200):
-                if os.path.exists(addr.removeprefix("ipc://")):
-                    break
-                gevent.sleep(0.05)
-            assert os.path.exists(addr.removeprefix("ipc://")), "worker never bound"
-            client.connect(addr)
-            # A call that starts the build and then gives up on it.
-            req = SmartPickle.dumps(("ping", (), {}, time.monotonic() + 0.3))
-            client.send_multipart([(1).to_bytes(8), req])
-            assert client.poll(10_000), "worker never replied"
-            client.recv_multipart()
-
-            client.send_multipart([b"0", SHUTDOWN])
-            deadline = time.monotonic() + 25
-            while worker.is_alive() and time.monotonic() < deadline:
-                gevent.sleep(0.1)
-            assert not worker.is_alive(), "the worker never returned"
-        finally:
-            client.close(linger=0)
-            ctx.term()
-            with contextlib.suppress(OSError):
-                os.unlink(addr.removeprefix("ipc://"))
-
-
 class TestBuildCancelledAtTeardown:
     def test_close_never_precedes_the_connect_it_would_release(self, tmp_path, monkeypatch):
         """Past the teardown join, asyncio.run cancels the build — but off_loop
@@ -524,19 +464,28 @@ class TestClientExitOnClose:
         assert "HOST SURVIVED" in proc.stdout, (proc.returncode, proc.stderr[-800:])
 
 
-class TestHandlersStopBeforeDispose:
-    def test_no_call_runs_after_the_client_is_closed(self, tmp_path):
-        """The teardown's wait for the build can complete it — and the
+class TestAsyncioTeardown:
+    def test_teardown_bounds_the_build_and_never_calls_a_closing_client(
+        self, tmp_path
+    ):
+        """Two teardowns of the asyncio worker, run in a child with no monkey
+        patching — the worker's real shape. In a patched host the executor's
+        threads are greenlets nothing drives, so the drain schedule never
+        happens there; and a build that failed before connect() let the
+        never-connects case pass too. Every witness below is asserted PRESENT
+        so an empty marker or an early failure can never pass.
+
+        drain: the teardown's wait for the build can complete it — and the
         shield's wake was registered before that wait's, so a handler parked
         on the build resumes AHEAD of teardown and submits the very call
         shutdown exists to prevent, into an object _dispose is about to
         close. Handlers are cancelled BEFORE the build wait instead.
 
-        Run in a child with no monkey patching — the worker's real shape. In
-        a patched host the executor's threads are greenlets nothing drives,
-        so the schedule never happens there and the old in-process version of
-        this test passed vacuously; "closed" is asserted PRESENT so an empty
-        marker can never pass again."""
+        never: the build is shielded, so it is never cancelled — an ordinary
+        async connect() waiting on something that never arrives is not the
+        swallow-your-cancellation case, and an unbounded teardown join means
+        serve() never returns at all. A spawned child hides this: its parent
+        terminates it either way."""
         import subprocess
         import sys
         import tempfile
@@ -544,10 +493,14 @@ class TestHandlersStopBeforeDispose:
         import uuid
 
         marker = tmp_path / "events.txt"
-        addr = f"ipc://{tempfile.gettempdir()}/gi-drain-{uuid.uuid4().hex[:8]}.sock"
+        addrs = [
+            f"ipc://{tempfile.gettempdir()}/gi-drain-{uuid.uuid4().hex[:8]}.sock"
+            for _ in range(2)
+        ]
         script = textwrap.dedent(
             f"""
             import functools
+            import os
             import threading
             import time
 
@@ -557,34 +510,41 @@ class TestHandlersStopBeforeDispose:
             from gisolate import _workers
             from gisolate._internal import SmartPickle
             from gisolate._workers import SHUTDOWN, WorkerConfig, asyncio_worker
-            from tests.helpers import slow_build_marker
+            from tests.helpers import never_connects_factory, slow_build_marker
 
-            _workers._HANDLER_DRAIN_GRACE = 1.0  # the build below outlasts it
-            addr = {addr!r}
-            cfg = WorkerConfig(
-                ipc_addr=addr,
-                factory_bytes=dill.dumps(
-                    functools.partial(slow_build_marker, {str(marker)!r}, 2.0)
-                ),
-            )
-            worker = threading.Thread(target=asyncio_worker, args=(cfg,), daemon=True)
-            worker.start()
             ctx = zmq.Context()
-            client = ctx.socket(zmq.DEALER)
-            for _ in range(200):
-                if __import__("os").path.exists(addr[6:]):
-                    break
-                time.sleep(0.05)
-            client.connect(addr)
+
+            def run(label, addr, factory, deadline, wait):
+                cfg = WorkerConfig(ipc_addr=addr, factory_bytes=dill.dumps(factory))
+                worker = threading.Thread(
+                    target=asyncio_worker, args=(cfg,), daemon=True
+                )
+                worker.start()
+                client = ctx.socket(zmq.DEALER)
+                for _ in range(200):
+                    if os.path.exists(addr[6:]):
+                        break
+                    time.sleep(0.05)
+                client.connect(addr)
+                req = SmartPickle.dumps(("ping", (), {{}}, time.monotonic() + deadline))
+                client.send_multipart([(1).to_bytes(8), req])
+                if client.poll(wait * 1000):
+                    reply = SmartPickle.loads(client.recv_multipart()[2])
+                    print(label, "REPLY", type(reply).__name__, flush=True)
+                client.send_multipart([b"0", SHUTDOWN])
+                worker.join(timeout=30)
+                print(label, "ALIVE" if worker.is_alive() else "DEAD", flush=True)
+                client.close(linger=0)
+
             # A deadline long enough that the handler is still waiting on the
             # build when the shutdown drain gives up on it.
-            req = SmartPickle.dumps(("ping", (), {{}}, time.monotonic() + 120))
-            client.send_multipart([(1).to_bytes(8), req])
-            time.sleep(0.5)
-            client.send_multipart([b"0", SHUTDOWN])
-            worker.join(timeout=30)
-            print("WORKER DEAD" if not worker.is_alive() else "WORKER ALIVE", flush=True)
-            client.close(linger=0)
+            _workers._HANDLER_DRAIN_GRACE = 1.0  # the build below outlasts it
+            run("drain", {addrs[0]!r},
+                functools.partial(slow_build_marker, {str(marker)!r}, 2.0), 120, 0.5)
+
+            _workers._HANDLER_DRAIN_GRACE = _workers._BUILD_DRAIN_GRACE = 0.5
+            run("never", {addrs[1]!r},
+                functools.partial(never_connects_factory, {str(marker)!r}), 0.3, 10)
             ctx.term()
             """
         )
@@ -595,12 +555,17 @@ class TestHandlersStopBeforeDispose:
             cwd=str(pathlib.Path(__file__).resolve().parent.parent),
             timeout=90,
         )
-        with contextlib.suppress(OSError):
-            os.unlink(addr.removeprefix("ipc://"))
-        assert "WORKER DEAD" in proc.stdout, (proc.returncode, proc.stderr[-800:])
+        for addr in addrs:
+            with contextlib.suppress(OSError):
+                os.unlink(addr.removeprefix("ipc://"))
+        out = proc.stdout.splitlines()
+        assert "drain DEAD" in out, (proc.returncode, proc.stdout, proc.stderr[-800:])
+        assert "never REPLY TimeoutError" in out, (proc.stdout, proc.stderr[-800:])
+        assert "never DEAD" in out, (proc.stdout, proc.stderr[-800:])
         events = marker.read_text().split() if marker.exists() else []
         assert "closed" in events, f"the dispose never saw the build's client: {events}"
         assert "called" not in events, f"a call ran against a closing client: {events}"
+        assert "connecting" in events, f"the build failed before connect(): {events}"
 
 
 class TestSlotAccounting:
