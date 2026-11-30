@@ -1083,6 +1083,21 @@ class TestStartInProgress:
             assert proxy.add(2, 3) == 5  # and it recovers
 
 
+def _record_socket_paths(monkeypatch):
+    """The socket path of every child a start launches, in order. A failed
+    start publishes nothing, so its address is not on the proxy to read back."""
+    paths = []
+    real_private = _internal.IpcLease.private
+
+    def record(address):
+        lease = real_private(address)
+        paths.append(lease._path)
+        return lease
+
+    monkeypatch.setattr(_internal.IpcLease, "private", record)
+    return paths
+
+
 class TestFailedStartCleansUp:
     def test_a_failure_after_spawn_leaves_no_socket_file(self, monkeypatch):
         """The child binds the address, and a start that fails after spawning it
@@ -1094,16 +1109,16 @@ class TestFailedStartCleansUp:
         with ProcessProxy.create(adder_factory, timeout=10) as proxy:
             assert proxy.add(1, 1) == 2
             proxy._stop()
-            before = set(os.listdir(proxy_mod._ZMQ_TMPDIR))
+            paths = _record_socket_paths(monkeypatch)
             bound = []
 
             def fail_once_bound(*_args, **_kwargs):
                 # Fail only after the child is really listening: terminating it
                 # mid-boot leaves no file, and the test would prove nothing.
                 deadline = time.monotonic() + 10
-                while not bound and time.monotonic() < deadline:
-                    bound.extend(set(os.listdir(proxy_mod._ZMQ_TMPDIR)) - before)
+                while not os.path.exists(paths[0]) and time.monotonic() < deadline:
                     gevent.sleep(0.05)
+                bound.append(os.path.exists(paths[0]))
                 raise RuntimeError("post-spawn failure")
 
             monkeypatch.setattr(proxy_mod.log, "info", fail_once_bound)
@@ -1111,8 +1126,8 @@ class TestFailedStartCleansUp:
                 proxy._start()
             monkeypatch.undo()
 
-            assert bound, "child never bound its socket"
-            assert not set(os.listdir(proxy_mod._ZMQ_TMPDIR)) - before
+            assert bound == [True], "child never bound its socket"
+            assert not os.path.exists(paths[0])
             assert proxy.add(2, 3) == 5  # and the proxy still recovers
 
     def test_an_interrupted_failed_start_still_reaps_the_child(self, monkeypatch):
@@ -1125,14 +1140,14 @@ class TestFailedStartCleansUp:
         with ProcessProxy.create(adder_factory, timeout=10) as proxy:
             assert proxy.add(1, 1) == 2
             proxy._stop()
-            before = set(os.listdir(proxy_mod._ZMQ_TMPDIR))
+            paths = _record_socket_paths(monkeypatch)
             bound, timers, children = [], [], []
 
             def fail_once_bound(*_args, **_kwargs):
                 deadline = time.monotonic() + 10
-                while not bound and time.monotonic() < deadline:
-                    bound.extend(set(os.listdir(proxy_mod._ZMQ_TMPDIR)) - before)
+                while not os.path.exists(paths[0]) and time.monotonic() < deadline:
                     gevent.sleep(0.05)
+                bound.append(os.path.exists(paths[0]))
                 # Started here, so it fires inside the cleanup below rather
                 # than during the spawn we just waited out.
                 timers.append(gevent.Timeout.start_new(0.2))
@@ -1155,21 +1170,21 @@ class TestFailedStartCleansUp:
                 timers[0].close()
             monkeypatch.undo()
 
-            assert bound, "child never bound its socket"
+            assert bound == [True], "child never bound its socket"
             # The detached cleanup unlinks the file a hub turn after the child
-            # is seen dead, so wait for both: checking the directory the
-            # instant the sentinel turned readable raced it (measured on
-            # Linux, where this greenlet won).
+            # is seen dead, so wait for both: checking the file the instant the
+            # sentinel turned readable raced it (measured on Linux, where this
+            # greenlet won).
             for _ in range(60):
                 if (
                     children
                     and _proc_exited(children[0])
-                    and not set(os.listdir(proxy_mod._ZMQ_TMPDIR)) - before
+                    and not os.path.exists(paths[0])
                 ):
                     break
                 gevent.sleep(0.05)
             assert children and _proc_exited(children[0]), "child left running"
-            assert not set(os.listdir(proxy_mod._ZMQ_TMPDIR)) - before
+            assert not os.path.exists(paths[0])
 
 
 class TestFinalizer:
@@ -1180,15 +1195,13 @@ class TestFinalizer:
         the ipc directory. Called directly, because a proxy whose reader is
         still running is reachable from the hub and never collected at all (see
         README, Known limits)."""
-        from gisolate import proxy as proxy_mod
-
-        before = set(os.listdir(proxy_mod._ZMQ_TMPDIR))
         proxy = ProcessProxy.create(adder_factory, timeout=10)
         assert proxy.add(1, 1) == 2
-        assert set(os.listdir(proxy_mod._ZMQ_TMPDIR)) - before, "child never bound"
+        path = proxy._lease._path
+        assert os.path.exists(path), "child never bound"
 
         proxy.__del__()
-        assert not set(os.listdir(proxy_mod._ZMQ_TMPDIR)) - before
+        assert not os.path.exists(path)
         proxy._process.join(timeout=5)
 
     def test_a_teardown_step_that_raises_still_releases_everything(self):
@@ -1197,11 +1210,9 @@ class TestFinalizer:
         the rest with it — and it runs on its own greenlet, so join() does not
         even report it. Pending callers then waited out their full timeout for
         a worker that was already gone."""
-        from gisolate import proxy as proxy_mod
-
-        before = set(os.listdir(proxy_mod._ZMQ_TMPDIR))
         proxy = ProcessProxy.create(adder_factory, timeout=10)
         assert proxy.add(1, 1) == 2
+        path = proxy._lease._path
         proxy._cleanup_process = lambda _process: (_ for _ in ()).throw(
             RuntimeError("the child would not go quietly")
         )
@@ -1210,7 +1221,7 @@ class TestFinalizer:
 
         proxy._stop(_internal.ProcessError("stopped"))
 
-        assert not set(os.listdir(proxy_mod._ZMQ_TMPDIR)) - before
+        assert not os.path.exists(path)
         with pytest.raises(ProcessError):
             waiter.get(timeout=5)
 
@@ -1383,9 +1394,7 @@ class TestReaderSpawnRefused:
         live child, a live transport and a socket file, and no proxy for the
         caller to clean any of it up with. The asyncio starts in this package
         roll that back; the gevent ones did not."""
-        from gisolate import proxy as proxy_mod
-
-        before = set(os.listdir(proxy_mod._ZMQ_TMPDIR))
+        paths = _record_socket_paths(monkeypatch)
         real_spawn = gevent.spawn
 
         def refuse(fn, *args, **kwargs):
@@ -1404,7 +1413,8 @@ class TestReaderSpawnRefused:
         # the failed __init__'s frame. The rollback is what makes the child gone
         # by the time the caller sees the exception.
         assert not set(multiprocessing.process._children) - children
-        assert not set(os.listdir(proxy_mod._ZMQ_TMPDIR)) - before
+        [path] = paths
+        assert not os.path.exists(path)
 
 
 class TestTeardownWithoutAGreenlet:
@@ -1416,11 +1426,9 @@ class TestTeardownWithoutAGreenlet:
         spawn the hub refuses used to raise with the child, the transport and
         the lease already taken off the proxy — reachable from nothing, and past
         __del__'s help."""
-        from gisolate import proxy as proxy_mod
-
-        before = set(os.listdir(proxy_mod._ZMQ_TMPDIR))
         proxy = ProcessProxy.create(adder_factory, timeout=10)
         assert proxy.add(1, 1) == 2
+        path = proxy._lease._path
         real_spawn = gevent.spawn
 
         def refuse(fn, *args, **kwargs):
@@ -1432,7 +1440,7 @@ class TestTeardownWithoutAGreenlet:
         proxy.shutdown()
         monkeypatch.undo()
 
-        assert not set(os.listdir(proxy_mod._ZMQ_TMPDIR)) - before
+        assert not os.path.exists(path)
 
 
 class TestErrorReplyResetsTheStreak:
@@ -1516,12 +1524,10 @@ class TestDelReleasesThroughARaisingClose:
         switch point — and the interpreter swallowing it is what makes the
         skip silent: the child's socket file stayed behind with the one
         cleanup a dropped proxy ever gets already spent."""
-        from gisolate import proxy as proxy_mod
-
-        before = set(os.listdir(proxy_mod._ZMQ_TMPDIR))
         proxy = ProcessProxy.create(adder_factory, timeout=10)
         assert proxy.add(1, 1) == 2
-        assert set(os.listdir(proxy_mod._ZMQ_TMPDIR)) - before, "child never bound"
+        path = proxy._lease._path
+        assert os.path.exists(path), "child never bound"
         process = proxy._process
 
         real_close = _internal.ZmqTransport.close
@@ -1538,7 +1544,7 @@ class TestDelReleasesThroughARaisingClose:
             proxy.__del__()
         monkeypatch.undo()
 
-        assert not set(os.listdir(proxy_mod._ZMQ_TMPDIR)) - before, (
+        assert not os.path.exists(path), (
             "the raising close skipped the lease release below it"
         )
         process.join(timeout=5)
