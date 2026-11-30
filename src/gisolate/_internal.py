@@ -1,15 +1,14 @@
 """Internal primitives: unpatched stdlib, exceptions, serialization."""
 
 import contextlib
-import logging
+import contextvars
+import multiprocessing.spawn as mp_spawn
 import os
 import pickle
 from typing import Any, Callable, Iterable, Protocol
 
 import dill
 import gevent.monkey
-
-log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Unpatched stdlib primitives
@@ -320,9 +319,22 @@ class ZmqTransport:
                     pass
 
 
-_reimport_lock = RLock()
-_reimport_users = 0
-_reimport_orig: Any = None
+_suppress_main: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "gisolate_suppress_main", default=False
+)
+_real_get_preparation_data = mp_spawn.get_preparation_data
+
+
+def _get_preparation_data(name: str) -> dict[str, Any]:
+    d = _real_get_preparation_data(name)
+    if _suppress_main.get():
+        d.pop("init_main_from_path", None)
+        d.pop("init_main_from_name", None)
+    return d
+
+
+# Installed once, for good: a pass-through outside suppress_main_reimport().
+mp_spawn.get_preparation_data = _get_preparation_data
 
 
 @contextlib.contextmanager
@@ -334,56 +346,15 @@ def suppress_main_reimport():
     their own modules, this reimport is unnecessary and causes errors
     (duplicate patches, side effects from re-executing main-module code).
 
-    The patch is a process global, so while it is on it applies to everyone:
-    an unrelated ``multiprocessing.Process`` started from another thread inside
-    this window, whose target is defined in ``__main__``, loses the preparation
-    it needs to resolve that target. Narrowing it to our own starts would mean
-    not going through ``get_preparation_data`` at all — a different way of
-    launching children, not a smaller patch.
+    A ContextVar, so it covers only starts in this greenlet or thread: an
+    unrelated ``multiprocessing.Process`` started elsewhere meanwhile keeps the
+    preparation its ``__main__``-defined target needs.
     """
-    import multiprocessing.spawn as mp_spawn
-
-    global _reimport_users, _reimport_orig
-
-    def _stripped(name):
-        d = _reimport_orig(name)
-        d.pop("init_main_from_path", None)
-        d.pop("init_main_from_name", None)
-        return d
-
-    # Refcounted, because this patches a process global and two starts can
-    # overlap: on a native thread each, or on two greenlets, since
-    # Process.start() writes the pickled payload down a pipe and can block.
-    # Saving and restoring per caller loses either way round — whoever leaves
-    # first either puts the real function back under a start that still needs
-    # it, or (worse, when the wrapper got saved as an "original") reinstates the
-    # wrapper for good, so every later Process silently loses its __main__
-    # preparation. The counter keeps it installed for exactly as long as
-    # somebody is starting. Both critical sections are yield-free, so greenlets
-    # cannot interleave inside them and the lock only has to hold threads apart.
-    with _reimport_lock:
-        if _reimport_users == 0:
-            # Read HERE, not before the lock: between an unlocked read and this
-            # point the last user could have left and restored the real
-            # function, and we would save our own wrapper as the original — and
-            # put it back for good on the way out.
-            _reimport_orig = getattr(mp_spawn, "get_preparation_data", None)
-            if _reimport_orig is not None:
-                mp_spawn.get_preparation_data = _stripped  # type: ignore[assignment]
-        _reimport_users += 1
-        patched = _reimport_orig is not None
-    if not patched:
-        log.warning(
-            "multiprocessing.spawn.get_preparation_data not found, "
-            "cannot suppress __main__ reimport"
-        )
+    token = _suppress_main.set(True)
     try:
         yield
     finally:
-        with _reimport_lock:
-            _reimport_users -= 1
-            if _reimport_users == 0 and _reimport_orig is not None:
-                mp_spawn.get_preparation_data = _reimport_orig  # type: ignore[assignment]
+        _suppress_main.reset(token)
 
 
 def require_ipc(address: str, who: str) -> None:

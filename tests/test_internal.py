@@ -146,77 +146,58 @@ class TestWrapException:
 # ---------------------------------------------------------------------------
 
 
+def _init_main_keys():
+    """What a spawn child would be told about __main__."""
+    import multiprocessing.spawn as mp_spawn
+
+    return {k for k in mp_spawn.get_preparation_data("__main__") if k.startswith("init_main")}
+
+
+@pytest.fixture
+def script_main(monkeypatch):
+    """`python app.py`: __main__ has a __file__ but no __spec__."""
+    import sys
+
+    main = sys.modules["__main__"]
+    monkeypatch.setattr(main, "__file__", "/tmp/fake_app.py")
+    monkeypatch.setattr(main, "__spec__", None)
+
+
 class TestSuppressMainReimport:
-    def test_strips_init_keys_from_preparation_data(self):
-        import multiprocessing.spawn as mp_spawn
-
-        orig_fn = mp_spawn.get_preparation_data
-
+    def test_strips_init_main_only_inside_the_gate(self, script_main):
         with suppress_main_reimport():
-            patched_data = mp_spawn.get_preparation_data("__main__")
-            assert "init_main_from_name" not in patched_data
-            assert "init_main_from_path" not in patched_data
+            assert _init_main_keys() == set()
+        assert _init_main_keys() == {"init_main_from_path"}
 
-        # Original function restored by identity
-        assert mp_spawn.get_preparation_data is orig_fn
-
-    def test_strips_init_main_from_path_for_script_mode(self, monkeypatch):
-        """Simulate `python app.py` where __main__ has __file__ but no __spec__."""
-        import multiprocessing.spawn as mp_spawn
-        import sys
-
-        main = sys.modules["__main__"]
-        monkeypatch.setattr(main, "__file__", "/tmp/fake_app.py")
-        monkeypatch.setattr(main, "__spec__", None)
-
-        with suppress_main_reimport():
-            data = mp_spawn.get_preparation_data("__main__")
-            assert "init_main_from_path" not in data
-
-
-class TestSuppressMainReimportConcurrency:
-    def test_overlapping_starters_restore_the_real_function(self):
-        """Two processes being started at once overlap inside this context
-        manager. Stacking a second wrapper made the one that left FIRST restore
-        the real function and the other reinstate a wrapper for good — after
-        which every unrelated multiprocessing.Process silently lost its
-        __main__ preparation and could fail to resolve a target defined there.
-        """
-        import multiprocessing.spawn as mp_spawn
-
+    def test_a_start_elsewhere_keeps_its_main_preparation(self, script_main):
+        """The gate covers only the greenlet or thread holding it. A process-wide
+        patch also stripped an unrelated Process started from another greenlet
+        or thread meanwhile, whose __main__-defined target then failed to
+        resolve in its child."""
+        import gevent.event
         import gevent.monkey
 
         Thread = gevent.monkey.get_original("threading", "Thread")
-        Event_ = gevent.monkey.get_original("threading", "Event")
+        inside, release = gevent.event.Event(), gevent.event.Event()
 
-        pristine = mp_spawn.get_preparation_data
-        first_in, second_in, first_out = Event_(), Event_(), Event_()
-
-        def first():
+        def holder():
             with suppress_main_reimport():
-                first_in.set()
-                second_in.wait(5)  # the other starter overlaps us…
-            first_out.set()  # …and we are the one that leaves first
+                inside.set()
+                release.wait()
 
-        observed = []
-
-        def second():
-            first_in.wait(5)
-            with suppress_main_reimport():
-                second_in.set()
-                first_out.wait(5)
-                # The other starter has left; ours has not. The patch must
-                # still be on, or this start's child re-executes __main__.
-                observed.append(mp_spawn.get_preparation_data)
-
-        threads = [Thread(target=first), Thread(target=second)]
-        for t in threads:
+        g = gevent.spawn(holder)
+        from_thread = []
+        try:
+            assert inside.wait(5)
+            from_greenlet = _init_main_keys()
+            t = Thread(target=lambda: from_thread.append(_init_main_keys()))
             t.start()
-        for t in threads:
-            t.join(timeout=10)
-
-        assert observed and observed[0] is not pristine
-        assert mp_spawn.get_preparation_data is pristine
+            t.join(5)
+        finally:
+            release.set()
+            g.join(5)
+        assert from_greenlet == {"init_main_from_path"}
+        assert from_thread == [{"init_main_from_path"}]
 
 
 class TestWrapExceptionBaseException:
