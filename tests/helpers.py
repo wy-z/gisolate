@@ -503,13 +503,6 @@ class NeverConnects:
             f.write("connecting\n")
         await asyncio.Event().wait()
 
-    def ping(self):
-        return "pong"
-
-
-def never_connects_factory(path):
-    return NeverConnects(path)
-
 
 class LateConnect:
     """Client whose synchronous connect() acquires its resource long after a

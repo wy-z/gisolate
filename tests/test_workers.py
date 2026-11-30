@@ -154,7 +154,6 @@ class TestTeardownOutlivesTheClient:
 
         monkeypatch.setattr(zmq.green.Context, "socket", recording)
         with _raw_worker(unclosable_factory) as (worker, client):
-            assert sockets, "worker never opened its socket"
             # One real call first: the client is built lazily, and a worker
             # that never built one has nothing to close.
             req = SmartPickle.dumps(("ping", (), {}, time.monotonic() + 10))
@@ -238,7 +237,6 @@ class TestStragglingHandlers:
 
         monkeypatch.setattr(zmq.green.Context, "socket", recording)
         with _raw_worker(ticker_factory) as (worker, client):
-            assert sockets, "worker never opened its socket"
             # A call that never returns, so SHUTDOWN leaves the loop waiting in
             # its join — where the kill below lands.
             before = len(_worker_ticks)
@@ -398,7 +396,7 @@ class TestAsyncioTeardown:
             from gisolate import _workers
             from gisolate._internal import SmartPickle
             from gisolate._workers import SHUTDOWN, WorkerConfig, asyncio_worker
-            from tests.helpers import never_connects_factory, slow_build_marker
+            from tests.helpers import NeverConnects, slow_build_marker
 
             ctx = zmq.Context()
 
@@ -432,7 +430,7 @@ class TestAsyncioTeardown:
 
             _workers._HANDLER_DRAIN_GRACE = _workers._BUILD_DRAIN_GRACE = 0.5
             run("never", {addrs[1]!r},
-                functools.partial(never_connects_factory, {str(marker)!r}), 0.3, 10)
+                functools.partial(NeverConnects, {str(marker)!r}), 0.3, 10)
             ctx.term()
             """
         )

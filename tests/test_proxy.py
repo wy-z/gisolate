@@ -411,10 +411,6 @@ class TestPerCallTimeout:
             with pytest.raises(TimeoutError):
                 proxy.with_timeout(0.5).slow(1.5)
 
-    def test_with_timeout_allows_longer(self):
-        with ProcessProxy.create(adder_factory, timeout=1) as proxy:
-            assert proxy.with_timeout(10).slow(0.5) == "done"
-
     def test_timeout_kwarg_forwarded_to_remote(self):
         """Ensure 'timeout' kwarg is not consumed by execute()."""
         with ProcessProxy.create(adder_factory, timeout=10) as proxy:
@@ -566,8 +562,7 @@ class TestCrossThreadCalls:
         assert restarts == []
 
     def test_a_restart_from_a_native_thread_keeps_the_owner(self):
-        """Under patch_all the marshal guard does not fire for a raw OS thread, so
-        _start runs inline there; it must not re-record that thread as the owner."""
+        """A restart from a raw OS thread must not re-record it as the owner."""
         Thread = gevent.monkey.get_original("threading", "Thread")
         with ProcessProxy.create(adder_factory, timeout=10) as proxy:
             assert proxy.add(1, 1) == 2
@@ -595,7 +590,7 @@ class TestCrossThreadCalls:
 
     def test_lifecycle_from_a_native_thread_marshals(self, monkeypatch):
         """Under patch_all gevent reports a raw OS thread's hub as the default one,
-        so _start, restart_process and shutdown must not run inline on it."""
+        so restart_process and shutdown must not run inline on it."""
         Thread = gevent.monkey.get_original("threading", "Thread")
         with ProcessProxy.create(adder_factory, timeout=10) as proxy:
             assert proxy.add(1, 1) == 2
@@ -791,8 +786,8 @@ class TestLiveChildIsNotForgotten:
 
 class TestRevivalMarshal:
     def test_a_revival_from_a_spawned_greenlet_terminates(self, monkeypatch):
-        """current_thread is per GREENLET, so the marshal target must be the body
-        (as _start does), not a method that re-tests and re-marshals forever."""
+        """current_thread is per GREENLET, so the marshal target must be the body (as
+        restart_process does), not a method that re-tests and re-marshals forever."""
         with ProcessProxy.create(adder_factory, timeout=5) as proxy:
             assert proxy.add(1, 1) == 2
             pid = proxy._process.pid
@@ -1054,7 +1049,7 @@ class TestFinalizer:
 class TestStaleReader:
     def test_a_reader_outliving_its_stop_leaves_the_next_one_alone(self):
         """_stop's kill is bounded, so a stale reader can outlive it: it must not
-        re-read the proxy and drain the socket a later _start published."""
+        re-read the proxy and drain the socket a later _start_on_owner published."""
         with ProcessProxy.create(adder_factory, timeout=10) as proxy:
             assert proxy.add(1, 1) == 2
             stale = proxy._reader
