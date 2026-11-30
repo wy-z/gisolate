@@ -1,7 +1,6 @@
 """Main hub: marshal tasks to the gevent default event loop."""
 
 import atexit
-import contextlib
 import logging
 import time
 from typing import Any, Callable
@@ -140,22 +139,18 @@ def shutdown() -> None:
 
 
 def _cleanup_resource_tracker() -> None:
-    """Close multiprocessing resource tracker fd to prevent hang on exit.
+    """Keep the resource tracker from hanging interpreter exit.
 
-    Under gevent monkey-patching, the resource tracker's pipe fd becomes
-    non-blocking, causing its _stop() to fail during interpreter shutdown.
-    Closing the fd directly lets the tracker process exit on its own.
+    Under gevent, the tracker's finalizer closes its pipe through gevent's
+    deferred ``os.close``, which never runs at finalization, so the tracker
+    never sees EOF — and that finalizer's ``waitpid`` is unbounded before
+    3.13.14 / 3.14.5. Dropping the fd skips it; the OS closes the fd at exit
+    and the tracker ends on EOF. Remove once the floor is >= 3.13.14 and
+    >= 3.14.5.
     """
-    with contextlib.suppress(Exception):
-        import multiprocessing.resource_tracker as rt
+    import multiprocessing.resource_tracker as rt
 
-        tracker = rt._resource_tracker
-        fd = getattr(tracker, "_fd", None)
-        if fd is not None:
-            import os
-
-            os.close(fd)
-            tracker._fd = None  # type: ignore[attr-defined]
+    rt._resource_tracker._fd = None  # type: ignore[attr-defined]
 
 
 # atexit runs in LIFO order: shutdown hub first, then clean resource tracker
