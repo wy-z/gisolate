@@ -166,6 +166,21 @@ class TestSuppressMainReimport:
         assert from_greenlet == {"init_main_from_path"}
         assert from_thread == [{"init_main_from_path"}]
 
+    def test_a_module_reload_keeps_a_single_gate(self, script_main):
+        """reload() reuses the module dict: the new install must not wrap the old."""
+        import importlib
+        import multiprocessing.spawn as mp_spawn
+
+        saved = dict(_internal.__dict__)
+        try:
+            importlib.reload(_internal)
+            assert _init_main_keys() == {"init_main_from_path"}
+            with _internal.suppress_main_reimport():
+                assert _init_main_keys() == set()
+        finally:
+            _internal.__dict__.update(saved)
+            mp_spawn.get_preparation_data = saved["_get_preparation_data"]
+
 
 class TestWrapExceptionBaseException:
     def test_a_reducer_raising_a_base_exception_still_wraps(self):

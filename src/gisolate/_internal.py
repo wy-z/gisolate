@@ -258,7 +258,8 @@ class ZmqTransport:
 _suppress_main: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "gisolate_suppress_main", default=False
 )
-_real_get_preparation_data = mp_spawn.get_preparation_data
+if "_real_get_preparation_data" not in globals():  # reload() keeps this dict
+    _real_get_preparation_data = mp_spawn.get_preparation_data
 
 
 def _get_preparation_data(name: str) -> dict[str, Any]:
