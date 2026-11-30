@@ -543,7 +543,7 @@ class ProcessSubscriber(_PubSubBase):
         dropping messages. A stale reader's transport is not ours to close."""
         if transport is not self._transport:
             return
-        self._snapshot_owned()
+        self._transport = self._reader = None
         transport.close()
 
     # ----- handler invocation -------------------------------------------

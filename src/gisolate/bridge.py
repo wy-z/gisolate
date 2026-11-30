@@ -104,9 +104,7 @@ class ProcessBridge:
             )
 
         req_id = next(self._req_id).to_bytes(8)
-        fut: asyncio.Future[tuple[bytes, bytes]] = (
-            asyncio.get_running_loop().create_future()
-        )
+        fut: asyncio.Future[tuple[bytes, bytes]] = loop.create_future()
         self._pending[req_id] = fut
 
         # Generation-bound: a close()+start() while we wait on the lock has
