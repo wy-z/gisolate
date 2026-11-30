@@ -395,47 +395,14 @@ class ProcessProxy(abc.ABC):
         hub.ensure_hub_started()
         # Recorded here and never again: this is the thread that owns the hub
         # the socket lives on, which does not change for the life of the proxy.
-        # _start used to re-record it, and _start does not always run where it
-        # thinks — under patch_all its marshal guard does not fire for a raw OS
-        # thread, so a restart from one made that thread the owner, and every
-        # later call from it then sent on the socket directly, against the
-        # reader greenlet that owns it.
         self._owner = _internal.current_thread()
-        self._start()
+        self._start_on_owner()
 
     # --- Lifecycle ---
 
-    def _start(self):
-        """Start the child process if not running. Marshals to the owning thread.
-
-        The predicate is thread identity, and the body is a separate method,
-        for reasons that are all measurable under ``patch_all()``:
-
-        - ``gevent.get_hub()`` hands a raw OS thread the MAIN hub, and its
-          ``loop.default`` is True there, so neither can tell a foreign thread
-          from the owner. The guard this replaces used ``loop.default`` and
-          therefore never fired: ``_stop``/``_start`` ran inline on whatever
-          thread called them, spawning greenlets and sending on the socket the
-          reader owns.
-        - ``get_original("threading", "get_ident")`` returns the same value on
-          every thread, so it cannot stand in either.
-        - ``current_thread()`` does tell a foreign thread apart — but it is per
-          GREENLET, not per thread: a greenlet spawned on the owning thread
-          reports a ``_DummyThread``. It is therefore conservative, marshalling
-          more often than strictly needed, which is safe. What it cannot do is
-          answer twice: the greenlet a marshal spawns would test again, decide
-          it is foreign, and marshal itself forever. Hence the split — the
-          marshal target is the body, which never re-tests.
-
-        Unbounded here on purpose: ``__init__`` calls this on the owner, and a
-        foreign-thread restart has already crossed a bounded marshal to reach it.
-        """
-        if _internal.current_thread() is not self._owner:
-            return hub.run_on_main_hub(self._start_on_owner)
-        self._start_on_owner()
-
     def _start_on_owner(self):
-        """``_start``'s body. Runs only on the owning thread — see ``_start``."""
+        """Start the child process if not running. Runs only on the owning
+        thread: ``__init__`` and the bodies of the marshalled restarts."""
         import zmq.green as zmq_green
 
         with self._lock:
@@ -491,7 +458,7 @@ class ProcessProxy(abc.ABC):
             try:
                 # Inside, so the finally below really does cover every path that
                 # sets it: an allocation failing between the guard and here left
-                # the flag claimed for good, and every later _start() returned
+                # the flag claimed for good, and every later start returned
                 # at the guard.
                 self._starting = True
                 addr = (
@@ -739,9 +706,27 @@ class ProcessProxy(abc.ABC):
         An attached proxy owns no process: this rebuilds its socket and reader
         and leaves the host serving.
         """
-        # Bounded, unlike _start's: a wedged hub cannot be fixed by waiting on
-        # it, and an unbounded marshal here outlives every deadline the caller
-        # set — _ensure_running reaches this from inside a call that has one.
+        # The predicate is thread identity, and the body is a separate method,
+        # for reasons that are all measurable under ``patch_all()``:
+        #
+        # - ``gevent.get_hub()`` hands a raw OS thread the MAIN hub, and its
+        #   ``loop.default`` is True there, so neither can tell a foreign thread
+        #   from the owner. A guard on ``loop.default`` never fired, and the
+        #   lifecycle ran inline on whatever thread called it, spawning
+        #   greenlets and sending on the socket the reader owns.
+        # - ``get_original("threading", "get_ident")`` returns the same value on
+        #   every thread, so it cannot stand in either.
+        # - ``current_thread()`` does tell a foreign thread apart — but it is per
+        #   GREENLET, not per thread: a greenlet spawned on the owning thread
+        #   reports a ``_DummyThread``. It is therefore conservative, marshalling
+        #   more often than strictly needed, which is safe. What it cannot do is
+        #   answer twice: the greenlet a marshal spawns would test again, decide
+        #   it is foreign, and marshal itself forever. Hence the split — the
+        #   marshal target is the body, which never re-tests.
+        #
+        # Bounded: a wedged hub cannot be fixed by waiting on it, and an
+        # unbounded marshal here outlives every deadline the caller set —
+        # _ensure_running reaches this from inside a call that has one.
         # WaitTimeout is a TimeoutError, and it escapes before _execute
         # registers a pending request, so it strands no waiter.
         if _internal.current_thread() is not self._owner:
@@ -749,7 +734,7 @@ class ProcessProxy(abc.ABC):
         self._restart_on_owner()
 
     def _restart_on_owner(self) -> None:
-        """``restart_process``'s body — see ``_start`` for why it is separate."""
+        """``restart_process``'s body — see there for why it is separate."""
         with self._lock:
             now = time.monotonic()
             # Uniform cooldown, dead child included: a client that crashes
@@ -763,8 +748,6 @@ class ProcessProxy(abc.ABC):
                 return
             self._last_restart = now
         self._stop(timeout=0.5)
-        # The body directly: we are already on the owner, and _start's guard is
-        # conservative enough to marshal a greenlet that is standing on it.
         self._start_on_owner()
 
     def shutdown(self, timeout: float = 10.0):
@@ -779,7 +762,7 @@ class ProcessProxy(abc.ABC):
         self._shutdown_on_owner(timeout)
 
     def _shutdown_on_owner(self, timeout: float) -> None:
-        """``shutdown``'s body — see ``_start`` for why it is separate."""
+        """``shutdown``'s body — see ``restart_process`` for why it is separate."""
         self._shutdown = True
         self._stop(timeout=timeout, graceful=True)
 
@@ -827,7 +810,7 @@ class ProcessProxy(abc.ABC):
         # Bound to THIS generation's socket, as pubsub's readers are: _stop's
         # kill is bounded, so a reader unwinding through slow client code can
         # outlive it — and everything below reached for whatever ``self`` held
-        # by then, which after the _start that follows is somebody else's.
+        # by then, which after the start that follows is somebody else's.
         transport = self._transport
         if transport is None:
             return
@@ -849,7 +832,7 @@ class ProcessProxy(abc.ABC):
             log.warning(f"Reader greenlet error: {e}", exc_info=True)
         finally:
             # Ours to stop only while it is still ours: a stale reader calling
-            # _stop here disconnected the child a later _start had published and
+            # _stop here disconnected the child a later start had published and
             # failed every call waiting on it.
             if transport is self._transport:
                 self._stop(_internal.ProcessError("Child process disconnected"))
@@ -884,7 +867,7 @@ class ProcessProxy(abc.ABC):
                 # switch point whenever it imports a class this process has not
                 # seen — so the kill can land right here. Answering it with an
                 # error and carrying on leaves the stopper waiting on a reader
-                # that no longer means to exit, and the _start that follows then
+                # that no longer means to exit, and the start that follows then
                 # publishes a second reader over a socket this one still drains.
                 raise
             # BaseException otherwise: reconstruction runs client code
@@ -1102,8 +1085,8 @@ class ProcessProxy(abc.ABC):
             # The BODY is the marshal target, never this method: current_thread
             # is per greenlet, so the greenlet a marshal spawns tests again,
             # decides it is foreign, and marshals itself forever. Measured at 21
-            # hops and climbing. Same split as _start's, and for the same
-            # reason.
+            # hops and climbing. Same split as restart_process's, and for the
+            # same reason.
             return hub.run_on_main_hub(
                 functools.partial(self._revive_on_owner, stale),
                 timeout=max(deadline - time.monotonic(), 0.0),
@@ -1111,7 +1094,7 @@ class ProcessProxy(abc.ABC):
         self._revive_on_owner(stale)
 
     def _revive_on_owner(self, stale: Any) -> None:
-        """``_revive``'s body — see ``_start`` for why it is separate."""
+        """``_revive``'s body — see ``restart_process`` for why it is separate."""
         if self._transport is not stale:
             return
         # The deadline bounds the marshal above — a queue we do not control —

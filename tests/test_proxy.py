@@ -642,7 +642,6 @@ class TestCrossThreadCalls:
 
             def worker():
                 try:
-                    proxy._start()
                     proxy.restart_process()
                     proxy.shutdown()
                 except BaseException as e:  # noqa: BLE001
@@ -655,7 +654,7 @@ class TestCrossThreadCalls:
                 gevent.sleep(0.05)
             assert not t.is_alive(), "a marshal never came back"
             assert "error" not in box, box["error"]
-            assert len(marshalled) == 3, marshalled
+            assert len(marshalled) == 2, marshalled
 
     def test_the_wait_spends_what_the_marshal_left(self):
         """The send marshal and the reply wait spend ONE budget. The wait used
@@ -1061,7 +1060,7 @@ class TestStartInProgress:
 
             monkeypatch.setattr(zmq.green, "Context", no_context)
             with pytest.raises(zmq.ZMQError):
-                proxy._start()
+                proxy._start_on_owner()
             assert not proxy._starting  # not wedged
             monkeypatch.undo()
             assert proxy.add(2, 3) == 5  # and it recovers
@@ -1107,7 +1106,7 @@ class TestFailedStartCleansUp:
 
             monkeypatch.setattr(proxy_mod.log, "info", fail_once_bound)
             with pytest.raises(RuntimeError):
-                proxy._start()
+                proxy._start_on_owner()
             monkeypatch.undo()
 
             assert bound == [True], "child never bound its socket"
@@ -1148,7 +1147,7 @@ class TestFailedStartCleansUp:
             proxy._cleanup_process = slow_cleanup
             try:
                 with pytest.raises(gevent.Timeout) as excinfo:
-                    proxy._start()
+                    proxy._start_on_owner()
                 assert excinfo.value is timers[0]
             finally:
                 timers[0].close()
