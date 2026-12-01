@@ -322,8 +322,6 @@ def asyncio_worker(cfg: WorkerConfig):
         """
         try:
             return await _build_once()
-        except KeyboardInterrupt:
-            raise
         except SystemExit as exc:
             # SystemExit in a task unwinds asyncio.run, ending the worker for
             # every client; a client's sys.exit() is a failed build, sent as a reply.
@@ -338,9 +336,8 @@ def asyncio_worker(cfg: WorkerConfig):
             # Cancelled by teardown: no close, since an executor connect may
             # still be acquiring what it would release; that client is lost. A
             # CancelledError merely leaked by client code is a failed connect.
-            task = asyncio.current_task()
             if isinstance(exc, asyncio.CancelledError) and (
-                task is None or task.cancelling()
+                (task := asyncio.current_task()) is None or task.cancelling()
             ):
                 raise
             # The build failure is the answer; a failing close must not replace it.
@@ -420,9 +417,8 @@ def asyncio_worker(cfg: WorkerConfig):
             # A CancelledError is ours (loop shutdown) only if this task has a
             # cancellation request; one leaked by client code is a failed call
             # and still gets a reply.
-            task = asyncio.current_task()
             if isinstance(e, asyncio.CancelledError) and (
-                task is None or task.cancelling()
+                (task := asyncio.current_task()) is None or task.cancelling()
             ):
                 raise
             result = _internal.wrap_exception(e, traceback.format_exc())
