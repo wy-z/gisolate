@@ -84,11 +84,13 @@ INTERRUPT_CONTAINED_ON_PURPOSE = {
 }
 
 
-def _reraises(handler: ast.ExceptHandler) -> bool:
-    """True when the handler ends up re-raising, so nothing is contained."""
+def _reraises(node: ast.ExceptHandler | ast.If) -> bool:
+    """True when the handler re-raises the interrupt: its own bare ``raise``, or one
+    under an ``if`` naming KeyboardInterrupt (other ifs pass only what they select)."""
     return any(
-        isinstance(node, ast.Raise) and node.exc is None
-        for node in ast.walk(handler)
+        _reraises(s) if isinstance(s, ast.If) and "KeyboardInterrupt" in ast.unparse(s.test)
+        else isinstance(s, ast.Raise) and s.exc is None
+        for s in node.body
     )
 
 
