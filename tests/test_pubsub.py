@@ -198,14 +198,16 @@ class TestProcessSubscriberLifecycle:
 @contextlib.contextmanager
 def _subscriber_thread(
     addr: str,
-    prefixes_and_buckets: dict[str, list[tuple[str, Any]]],
+    subscriptions: list[tuple[str, Any]],
     serializer=None,
     task_factory=None,
 ):
     """Run a SUB in its own thread with its own asyncio loop for the block.
 
-    Yields only once the subscriber has started, and stops + joins the thread
-    on exit — including when the readiness wait itself fails.
+    Each subscription pairs a prefix with a handler, or with a list that an
+    appending handler fills with ``(topic, payload)``. Yields only once the
+    subscriber has started, and stops + joins the thread on exit — including
+    when the readiness wait itself fails.
     """
     ready_evt, stop_evt = threading.Event(), threading.Event()
 
@@ -215,7 +217,7 @@ def _subscriber_thread(
                 asyncio.get_running_loop().set_task_factory(task_factory)
             kwargs = {"serializer": serializer} if serializer else {}
             sub = ProcessSubscriber(addr, **kwargs)
-            for prefix, bucket in prefixes_and_buckets.items():
+            for prefix, sink in subscriptions:
 
                 def make_handler(b):
                     async def handler(topic, payload):
@@ -223,7 +225,9 @@ def _subscriber_thread(
 
                     return handler
 
-                sub.subscribe(prefix, make_handler(bucket))
+                sub.subscribe(
+                    prefix, make_handler(sink) if isinstance(sink, list) else sink
+                )
             sub.start()
             ready_evt.set()
             try:
@@ -278,7 +282,7 @@ class TestPubSubIntegration:
     def test_roundtrip_default_serializer(self):
         addr = _make_addr()
         bucket: list[tuple[str, Any]] = []
-        with _subscriber_thread(addr, {"v1.snap.": bucket}):
+        with _subscriber_thread(addr, [("v1.snap.", bucket)]):
             with ProcessPublisher(addr) as pub:
                 # Give SUB a moment to actually establish its connection so
                 # the very first message is not lost (PUB drops without peer).
@@ -296,40 +300,9 @@ class TestPubSubIntegration:
         snap: list[tuple[str, Any]] = []
         snap2: list[tuple[str, Any]] = []
         hb: list[tuple[str, Any]] = []
-        ready = threading.Event()
-        stop = threading.Event()
-
-        # Subscribe two handlers under v1.snap. plus one for v1.heartbeat.
-        def runner() -> None:
-            async def main() -> None:
-                sub = ProcessSubscriber(addr)
-
-                async def on_snap(topic, payload):
-                    snap.append((topic, payload))
-
-                async def on_snap2(topic, payload):
-                    snap2.append((topic, payload))
-
-                async def on_hb(topic, payload):
-                    hb.append((topic, payload))
-
-                sub.subscribe("v1.snap.", on_snap)
-                sub.subscribe("v1.snap.", on_snap2)
-                sub.subscribe("v1.heartbeat.", on_hb)
-                sub.start()
-                ready.set()
-                try:
-                    while not stop.is_set():
-                        await asyncio.sleep(0.05)
-                finally:
-                    await sub.close()
-
-            asyncio.run(main())
-
-        thread = threading.Thread(target=runner, daemon=True)
-        thread.start()
-        try:
-            assert ready.wait(2.0)
+        # Two handlers under v1.snap. plus one for v1.heartbeat.
+        subs = [("v1.snap.", snap), ("v1.snap.", snap2), ("v1.heartbeat.", hb)]
+        with _subscriber_thread(addr, subs):
             with ProcessPublisher(addr) as pub:
                 gevent.sleep(0.2)
                 pub.publish("v1.snap.AAPL", {"price": 1})
@@ -344,9 +317,6 @@ class TestPubSubIntegration:
                 # Verify unmatched topic was NOT delivered to any handler.
                 gevent.sleep(0.1)
                 assert all("unmatched" not in t for t, _ in snap + snap2 + hb)
-        finally:
-            stop.set()
-            thread.join(timeout=3)
 
     def test_async_subscriber_with_eager_task_factory(self):
         """With asyncio.eager_task_factory (3.12+) the reader runs synchronously
@@ -355,7 +325,7 @@ class TestPubSubIntegration:
         addr = _make_addr()
         got: list[tuple[str, Any]] = []
         with _subscriber_thread(
-            addr, {"v1.": got}, task_factory=asyncio.eager_task_factory
+            addr, [("v1.", got)], task_factory=asyncio.eager_task_factory
         ):
             with ProcessPublisher(addr) as pub:
                 gevent.sleep(0.2)
@@ -366,44 +336,17 @@ class TestPubSubIntegration:
     def test_handler_exception_does_not_kill_reader(self):
         addr = _make_addr()
         good: list[tuple[str, Any]] = []
-        ready = threading.Event()
-        stop = threading.Event()
 
-        def runner() -> None:
-            async def main() -> None:
-                sub = ProcessSubscriber(addr)
+        async def bad(_topic, _payload):
+            raise RuntimeError("boom")
 
-                async def bad(_topic, _payload):
-                    raise RuntimeError("boom")
-
-                async def fine(topic, payload):
-                    good.append((topic, payload))
-
-                sub.subscribe("v1.x.", bad)
-                sub.subscribe("v1.x.", fine)
-                sub.start()
-                ready.set()
-                try:
-                    while not stop.is_set():
-                        await asyncio.sleep(0.05)
-                finally:
-                    await sub.close()
-
-            asyncio.run(main())
-
-        thread = threading.Thread(target=runner, daemon=True)
-        thread.start()
-        try:
-            assert ready.wait(2.0)
+        with _subscriber_thread(addr, [("v1.x.", bad), ("v1.x.", good)]):
             with ProcessPublisher(addr) as pub:
                 gevent.sleep(0.2)
                 for i in range(3):
                     pub.publish("v1.x.k", {"i": i})
                 assert _wait_until(lambda: len(good) >= 3)
                 assert good == [("v1.x.k", {"i": i}) for i in range(3)]
-        finally:
-            stop.set()
-            thread.join(timeout=3)
 
     def test_unsubscribe_stops_delivery(self):
         addr = _make_addr()
@@ -555,44 +498,17 @@ class TestPubSubIntegration:
         """A handler raising CancelledError must not kill the reader task."""
         addr = _make_addr()
         good: list[tuple[str, Any]] = []
-        ready = threading.Event()
-        stop = threading.Event()
 
-        def runner() -> None:
-            async def main() -> None:
-                sub = ProcessSubscriber(addr)
+        async def bad(_topic, _payload):
+            raise asyncio.CancelledError("simulated")
 
-                async def bad(_topic, _payload):
-                    raise asyncio.CancelledError("simulated")
-
-                async def fine(topic, payload):
-                    good.append((topic, payload))
-
-                sub.subscribe("v1.x.", bad)
-                sub.subscribe("v1.x.", fine)
-                sub.start()
-                ready.set()
-                try:
-                    while not stop.is_set():
-                        await asyncio.sleep(0.05)
-                finally:
-                    await sub.close()
-
-            asyncio.run(main())
-
-        thread = threading.Thread(target=runner, daemon=True)
-        thread.start()
-        try:
-            assert ready.wait(2.0)
+        with _subscriber_thread(addr, [("v1.x.", bad), ("v1.x.", good)]):
             with ProcessPublisher(addr) as pub:
                 gevent.sleep(0.2)
                 for i in range(3):
                     pub.publish("v1.x.k", {"i": i})
                 assert _wait_until(lambda: len(good) >= 3, timeout=3.0)
                 assert good == [("v1.x.k", {"i": i}) for i in range(3)]
-        finally:
-            stop.set()
-            thread.join(timeout=3)
 
     def test_subscriber_close_then_restart(self):
         """After close+start, subscriber gets a fresh context and resumes delivery."""
@@ -705,7 +621,9 @@ class TestPubSubIntegration:
     def test_custom_serializer_end_to_end(self):
         addr = _make_addr()
         bucket: list[tuple[str, Any]] = []
-        with _subscriber_thread(addr, {"v1.json.": bucket}, serializer=JSONSerializer):
+        with _subscriber_thread(
+            addr, [("v1.json.", bucket)], serializer=JSONSerializer
+        ):
             with ProcessPublisher(addr, serializer=JSONSerializer) as pub:
                 gevent.sleep(0.2)
                 pub.publish("v1.json.x", {"a": 1, "b": [1, 2, 3]})
