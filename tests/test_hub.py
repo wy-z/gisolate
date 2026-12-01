@@ -82,9 +82,6 @@ class TestMarshalledInterrupt:
 
             from gisolate import hub
 
-            Thread = monkey.get_original("threading", "Thread")
-            real_sleep = monkey.get_original("time", "sleep")
-
             def interrupting():
                 raise KeyboardInterrupt
 
@@ -97,13 +94,9 @@ class TestMarshalledInterrupt:
                     box["thread"] = type(exc).__name__
 
             hub.ensure_hub_started()
-            t = Thread(target=worker, daemon=True)
-            t.start()
+            call = gevent.get_hub().threadpool.spawn(worker)
             try:
-                for _ in range(200):
-                    if not t.is_alive():
-                        break
-                    gevent.sleep(0.05)
+                call.get(timeout=10)
                 print("HOST STILL RUNNING", box, flush=True)
             except KeyboardInterrupt:
                 print("HOST INTERRUPTED", box, flush=True)

@@ -18,8 +18,8 @@ from .helpers import ExitsOnSecondPickle, FailsToSerializeHostilely
 def _raw_worker(factory, *, max_concurrency=None, use_asyncio=False):
     """A worker serving ``factory`` in THIS process, and a DEALER speaking the
     raw protocol to it: yields ``(worker, client)``. The gevent worker runs in
-    a greenlet; the asyncio one in a native thread, which nothing can kill, so
-    a test that starts one shuts it down itself."""
+    a greenlet; the asyncio one in a Thread that has no kill (under patch_all
+    also a greenlet), so a test that starts one shuts it down itself."""
     import tempfile
     import uuid
 

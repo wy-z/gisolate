@@ -498,100 +498,41 @@ class TestCrossThreadCalls:
     send to the main hub — the zmq.green socket is single-thread-owned."""
 
     def test_call_from_native_thread(self):
-        Thread = gevent.monkey.get_original("threading", "Thread")
         with ProcessProxy.create(adder_factory, timeout=10) as proxy:
-            box = {}
-
-            def worker():
-                try:
-                    box["result"] = proxy.add(7, 8)
-                except Exception as e:  # noqa: BLE001
-                    box["error"] = e
-
-            t = Thread(target=worker)
-            t.start()
-            t.join(timeout=15)
-
-        assert box.get("error") is None
-        assert box["result"] == 15
+            call = gevent.get_hub().threadpool.spawn(proxy.add, 7, 8)
+            assert call.get(timeout=15) == 15
 
     def test_concurrent_native_threads(self):
-        Thread = gevent.monkey.get_original("threading", "Thread")
         with ProcessProxy.create(adder_factory, timeout=10) as proxy:
-            results: list[int] = []
-            lock = gevent.monkey.get_original("threading", "Lock")()
-
-            def worker(i):
-                r = proxy.add(i, i)
-                with lock:
-                    results.append(r)
-
-            threads = [Thread(target=worker, args=(i,)) for i in range(8)]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join(timeout=15)
-
-        assert sorted(results) == [2 * i for i in range(8)]
+            pool = gevent.get_hub().threadpool
+            calls = [pool.spawn(proxy.add, i, i) for i in range(8)]
+            assert [c.get(timeout=15) for c in calls] == [2 * i for i in range(8)]
 
     def test_send_fails_fast_when_hub_unresponsive(self, monkeypatch):
         """A wedged main hub must make a non-owner send time out and raise
         TimeoutError, without triggering a (futile) child restart."""
-        Thread = gevent.monkey.get_original("threading", "Thread")
         with ProcessProxy.create(adder_factory, timeout=0.5) as proxy:
             # Simulate a wedged hub: scheduled callbacks are dropped.
             monkeypatch.setattr(hub, "_schedule", lambda *_: None)
             restarts: list[int] = []
             monkeypatch.setattr(proxy, "restart_process", lambda: restarts.append(1))
-
-            box: dict = {}
-
-            def worker():
-                try:
-                    proxy.add(1, 2)
-                except Exception as e:  # noqa: BLE001
-                    box["error"] = e
-
-            t = Thread(target=worker)
-            t.start()
-            t.join(timeout=10)
-
-        err = box.get("error")
-        assert isinstance(err, TimeoutError)
-        assert "main hub unresponsive" in str(err)
+            call = gevent.get_hub().threadpool.spawn(proxy.add, 1, 2)
+            with pytest.raises(TimeoutError, match="main hub unresponsive"):
+                call.get(timeout=10)
         assert restarts == []
 
     def test_a_restart_from_a_native_thread_keeps_the_owner(self):
         """A restart from a raw OS thread must not re-record it as the owner."""
-        Thread = gevent.monkey.get_original("threading", "Thread")
         with ProcessProxy.create(adder_factory, timeout=10) as proxy:
             assert proxy.add(1, 1) == 2
             owner = proxy._owner
-            box: dict = {}
-
-            def worker():
-                try:
-                    proxy.restart_process()
-                    box["owner"] = proxy._owner
-                except BaseException as e:  # noqa: BLE001
-                    box["error"] = e
-
-            t = Thread(target=worker, daemon=True)
-            t.start()
-            # Cooperatively, not Thread.join: the restart now marshals, and a
-            # blocking join would stop the very hub it is waiting on.
-            deadline = time.monotonic() + 30
-            while t.is_alive() and time.monotonic() < deadline:
-                gevent.sleep(0.05)
-            assert not t.is_alive(), "the marshal never came back"
-            assert "error" not in box, box["error"]
-            assert box["owner"] is owner, "a restart took ownership of the socket"
+            gevent.get_hub().threadpool.spawn(proxy.restart_process).get(timeout=30)
+            assert proxy._owner is owner, "a restart took ownership of the socket"
             assert proxy.add(2, 3) == 5
 
     def test_lifecycle_from_a_native_thread_marshals(self, monkeypatch):
-        """Under patch_all gevent reports a raw OS thread's hub as the default one,
-        so restart_process and shutdown must not run inline on it."""
-        Thread = gevent.monkey.get_original("threading", "Thread")
+        """A pool worker is a foreign OS thread with its own hub, so
+        restart_process and shutdown must marshal, not run inline on it."""
         with ProcessProxy.create(adder_factory, timeout=10) as proxy:
             assert proxy.add(1, 1) == 2
             marshalled: list[str] = []
@@ -602,22 +543,12 @@ class TestCrossThreadCalls:
                 return real(func, timeout)
 
             monkeypatch.setattr(hub, "run_on_main_hub", spy)
-            box: dict = {}
 
             def worker():
-                try:
-                    proxy.restart_process()
-                    proxy.shutdown()
-                except BaseException as e:  # noqa: BLE001
-                    box["error"] = e
+                proxy.restart_process()
+                proxy.shutdown()
 
-            t = Thread(target=worker, daemon=True)
-            t.start()
-            deadline = time.monotonic() + 30
-            while t.is_alive() and time.monotonic() < deadline:
-                gevent.sleep(0.05)
-            assert not t.is_alive(), "a marshal never came back"
-            assert "error" not in box, box["error"]
+            gevent.get_hub().threadpool.spawn(worker).get(timeout=30)
             assert len(marshalled) == 2, marshalled
 
     def test_the_wait_spends_what_the_marshal_left(self):
@@ -625,7 +556,6 @@ class TestCrossThreadCalls:
         import tempfile
         import uuid
 
-        Thread = gevent.monkey.get_original("threading", "Thread")
         # Attached, with no host: nothing ever replies, so the wait is the only
         # thing that can end the call.
         address = f"ipc://{tempfile.gettempdir()}/gi-none-{uuid.uuid4().hex[:8]}.sock"
@@ -638,51 +568,29 @@ class TestCrossThreadCalls:
                 original(req_id, frames)
 
             proxy._raw_send = slow_marshal
-            box: dict = {}
 
             def worker():
-                start = time.monotonic()
-                try:
-                    proxy.with_timeout(4).add(1, 2)
-                except BaseException as e:  # noqa: BLE001
-                    box["error"] = e
-                box["elapsed"] = time.monotonic() - start
+                with pytest.raises(TimeoutError, match="timed out after"):
+                    proxy.add(1, 2)
 
-            t = Thread(target=worker, daemon=True)
-            t.start()
-            deadline = time.monotonic() + 30
-            while t.is_alive() and time.monotonic() < deadline:
-                gevent.sleep(0.05)
-            assert not t.is_alive(), "the call never came back"
-            assert isinstance(box.get("error"), TimeoutError), box.get("error")
-            assert box["elapsed"] < 8.0, f"took {box['elapsed']:.1f}s of a 4s budget"
+            start = time.monotonic()
+            gevent.get_hub().threadpool.spawn(worker).get(timeout=30)
+            elapsed = time.monotonic() - start
+            assert elapsed < 8.0, f"took {elapsed:.1f}s of a 4s budget"
         finally:
             proxy.shutdown()
 
     def test_remote_timeout_error_not_masked_cross_thread(self):
         """Non-owner path (hub.AsyncResult): a remote TimeoutError must not be
         rewritten as a local wait-timeout (same type here)."""
-        Thread = gevent.monkey.get_original("threading", "Thread")
         with ProcessProxy.create(
             adder_factory,
             timeout=10,
             patch_kwargs={"thread": False, "os": False},
         ) as proxy:
-            box: dict = {}
-
-            def worker():
-                try:
-                    proxy.raise_timeout()
-                except Exception as e:  # noqa: BLE001
-                    box["error"] = e
-
-            t = Thread(target=worker)
-            t.start()
-            t.join(timeout=15)
-
-        err = box.get("error")
-        assert isinstance(err, TimeoutError)
-        assert "quota exceeded" in str(err)
+            call = gevent.get_hub().threadpool.spawn(proxy.raise_timeout)
+            with pytest.raises(TimeoutError, match="quota exceeded"):
+                call.get(timeout=15)
 
     def test_raw_send_drops_stale_request(self):
         """A late marshaled send no-ops once the request is gone, so a stale frame
