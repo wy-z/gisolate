@@ -546,51 +546,10 @@ class TestModeNormalisation:
 
 async def _call_and_report(bridge):
     result = await bridge.call(len, "abc", timeout=10)
-    return result, bridge._transport
+    return result, bridge._transport, bridge._send_lock
 
 
 class TestLoopChange:
-    def test_a_new_loop_gets_a_new_send_lock(self):
-        """asyncio.Lock stays bound to a loop that is gone: a second concurrent call
-        under the next asyncio.run() must complete or time out, not raise "bound to
-        a different event loop"."""
-
-        class Blocked:
-            async def send_multipart(self, _parts):
-                await asyncio.sleep(30)
-
-            async def recv_multipart(self):  # for the reader the revival spawns
-                await asyncio.sleep(30)
-
-        bridge = ProcessBridge(_make_addr(), mode=ProcessBridge.Mode.CLIENT)
-
-        async def under_first_loop():
-            bridge._started = True
-            bridge._send_lock = asyncio.Lock()
-            bridge._loop = asyncio.get_running_loop()
-            bridge._transport = _fake_transport(Blocked())
-            bridge._reader_task = asyncio.ensure_future(asyncio.sleep(30))
-            with contextlib.suppress(BaseException):
-                await bridge.call(len, "abc", timeout=0.2)
-            bridge._reader_task.cancel()
-            with contextlib.suppress(BaseException):
-                await bridge._reader_task
-            return bridge._send_lock
-
-        first_lock = asyncio.run(under_first_loop())
-
-        async def under_second_loop():
-            with contextlib.suppress(BaseException):
-                await bridge.call(len, "abc", timeout=0.2)
-            reader = bridge._reader_task
-            if reader is not None:
-                reader.cancel()
-                with contextlib.suppress(BaseException):
-                    await reader
-            return bridge._send_lock
-
-        assert asyncio.run(under_second_loop()) is not first_lock
-
     def test_a_call_after_the_old_loop_closed(self):
         """The reader belongs to a loop that no longer runs; cancelling it must not
         fail the call that rebuilds the client."""
@@ -632,9 +591,10 @@ class TestLoopChange:
             client.close()
             server.close()
 
-    def test_a_new_loop_gets_a_new_transport(self):
+    def test_a_new_loop_gets_a_new_transport_and_send_lock(self):
         """A reader left on the stopped loop would stay ahead of the new one in
-        pyzmq's single receive queue; rebuilding the whole client clears it."""
+        pyzmq's single receive queue, and an asyncio.Lock stays bound to a loop
+        that is gone; rebuilding the whole client clears both."""
         addr = _make_addr()
         server = ProcessBridge(addr, mode=ProcessBridge.Mode.SERVER).start()
         client = ProcessBridge(addr, mode=ProcessBridge.Mode.CLIENT)
@@ -643,6 +603,7 @@ class TestLoopChange:
             second = asyncio.run(_call_and_report(client))
             assert first[0] == second[0] == 3  # both calls really answered
             assert first[1] is not second[1]  # and on different transports
+            assert first[2] is not second[2]  # each with its own send lock
         finally:
             client.close()
             server.close()
