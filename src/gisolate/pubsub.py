@@ -36,10 +36,6 @@ class Runtime(enum.StrEnum):
 
 
 class _PubSubBase(abc.ABC):
-    # _start_* implementations own setting ``self._started = True`` once
-    # their resources are live. start() must NOT set it afterwards: with an
-    # eager task factory a handler may run close() *inside* _start_async,
-    # and a trailing flag-set here would resurrect the closed instance.
     @abc.abstractmethod
     def _start_gevent(self) -> None: ...
 
@@ -59,11 +55,9 @@ class _PubSubBase(abc.ABC):
         serializer: _internal.Serializer,
     ):
         self._addr = address
-        # Normalize so a stray ``"gevent"`` / ``"asyncio"`` string doesn't
-        # silently fall through to the else-branch in mode dispatch.
+        # Normalized: dispatch compares by identity, so a plain string misroutes.
         self._runtime = Runtime(runtime)
         self._serializer = serializer
-        self._started = False
         self._transport: _internal.ZmqTransport | None = None
 
     def __del__(self):
@@ -107,7 +101,7 @@ class _PubSubBase(abc.ABC):
         Subsequent calls on the instance must run on that same loop/hub
         (ZMQ sockets are not thread-safe).
         """
-        if self._started:
+        if self._transport is not None:
             return self
         if self._runtime is Runtime.GEVENT:
             self._start_gevent()
@@ -177,26 +171,18 @@ class ProcessPublisher(_PubSubBase):
         import gevent.lock
         import zmq.green
 
-        # Before the bind, like the running-loop check in the async start: the
-        # bind is the step that creates something to release, and anything
-        # failing after it — a MemoryError here is the realistic one — leaves a
-        # bound socket that only the traceback can reach, since _transport is
-        # still None for close() and __del__.
+        # Before the bind, so a failure here cannot strand a bound socket.
         self._send_lock = gevent.lock.Semaphore()
         self._transport = self._bind_pub(zmq.green.Context)
-        self._started = True
 
     def _start_async(self) -> None:
         import zmq.asyncio
 
-        # Require a running loop *before* allocating ZMQ resources, so a
-        # caller misusing the API doesn't leave the publisher half-built. The
-        # lock is here for the same reason — see the gevent start.
+        # Loop check and lock before the bind, as in the gevent start.
         asyncio.get_running_loop()
         self._send_lock = asyncio.Lock()
 
         self._transport = self._bind_pub(zmq.asyncio.Context)
-        self._started = True
 
     def _bind_pub(self, context_factory: Any) -> _internal.ZmqTransport:
         import zmq
@@ -218,7 +204,7 @@ class ProcessPublisher(_PubSubBase):
         Returns ``None`` in GEVENT mode; returns a coroutine in ASYNC mode —
         the caller must ``await`` it.
         """
-        if not self._started:
+        if self._transport is None:
             raise RuntimeError("ProcessPublisher.publish() called before start()")
         if self._runtime is Runtime.GEVENT:
             self._publish_gevent(topic, payload)
@@ -229,20 +215,14 @@ class ProcessPublisher(_PubSubBase):
         import zmq
 
         data = self._serializer.dumps(payload)
-        # Bound to THIS generation, like the bridge's call(): waiting on the
-        # lock is where a close+start lands, and re-reading ``self`` after it
-        # sent on the NEW generation's socket while holding the OLD lock —
-        # beside a publish legitimately holding the new one, interleaving
-        # their multipart frames. A publish accepted before the close is that
-        # generation's message; it drops with it.
+        # Generation-bound: a close+start can land while we wait on the lock,
+        # and sending on the new socket under the old lock interleaves frames.
+        # A publish accepted before the close drops with its generation.
         transport, lock = self._transport, self._send_lock
         if transport is None:
             return
         with lock:
-            # Concurrent close() may have torn the socket down between our
-            # _started check above and acquiring the lock; re-check — against
-            # the generation we captured, not whatever replaced it.
-            if not self._started or transport is not self._transport:
+            if transport is not self._transport:
                 return
             try:
                 transport.sock.send_multipart(
@@ -263,7 +243,7 @@ class ProcessPublisher(_PubSubBase):
         if transport is None:
             return
         async with lock:
-            if not self._started or transport is not self._transport:
+            if transport is not self._transport:
                 return
             try:
                 await transport.sock.send_multipart(
@@ -275,31 +255,26 @@ class ProcessPublisher(_PubSubBase):
                 log.warning("publisher send failed for topic %s: %s", topic, exc)
 
     def _close_gevent(self) -> None:
-        # Bound to THIS generation, like the publishes: parking on the lock is
-        # where a close+restart lands, and a stale closer that woke holding
-        # the OLD generation's lock used to re-read ``self`` and tear down the
-        # generation the restart had just published.
+        # Generation-bound, like the publishes: a stale closer must not tear
+        # down the generation a restart published.
         transport, lock = self._transport, self._send_lock
-        if not self._started or transport is None:
+        if transport is None:
             return
-        # Serialize with publish(): closing while a greenlet is mid-send is
-        # undefined. publish() re-checks the generation inside the same lock.
+        # Under the send lock: closing mid-send is undefined.
         with lock:
             if transport is not self._transport:
                 return  # this generation is already closed; the fresh one is not ours
-            self._started = False
             self._transport = None
         transport.close()
 
     async def _close_async(self) -> None:
         # Generation-bound — see the gevent path.
         transport, lock = self._transport, self._send_lock
-        if not self._started or transport is None:
+        if transport is None:
             return
         async with lock:
             if transport is not self._transport:
                 return
-            self._started = False
             self._transport = None
         transport.close()
 
@@ -316,14 +291,11 @@ class ProcessSubscriber(_PubSubBase):
     Multiple handlers may share a prefix and are invoked concurrently. An
     exception in one handler is logged but does not kill the reader.
 
-    ``close`` is safe to call from inside a handler: the reader is not
-    joined in that case (joining yourself would deadlock); sibling handlers
-    in the current dispatch are allowed to finish — the reader is never
-    cancelled, so the dispatch is not torn down. That guarantee is why close
-    never kills a handler, so one that does not return outlives it, holding a
-    greenlet or a task until the process ends. Only the batch in flight can be
-    outstanding, though: the reader waits for each dispatch before receiving
-    the next.
+    ``close`` is safe to call from inside a handler: the reader is then not
+    joined (that would deadlock) and is never cancelled, so sibling handlers in
+    the current dispatch finish. Hence close never kills a handler: one that
+    does not return outlives it until the process ends — at most the batch in
+    flight, since the reader waits for each dispatch before the next.
 
     Args:
         address: IPC/TCP address (e.g., ``"ipc:///tmp/stream.sock"``).
@@ -358,9 +330,8 @@ class ProcessSubscriber(_PubSubBase):
     ):
         super().__init__(address, runtime, serializer)
         self._reader: Any = None  # asyncio.Task in ASYNC, Greenlet in GEVENT
-        # Tasks/greenlets currently running ._invoke. close() consults this
-        # to detect "called from a handler my reader is awaiting" and skip
-        # the reader-join (which would self-deadlock).
+        # Tasks/greenlets running a handler: close() from one of them skips
+        # the reader join, which would self-deadlock.
         self._handler_workers: set[Any] = set()
         self._handlers: dict[str, list[Handler]] = {}
 
@@ -368,48 +339,22 @@ class ProcessSubscriber(_PubSubBase):
         import zmq.asyncio
 
         loop = asyncio.get_running_loop()
-        transport = self._connect_sub(zmq.asyncio.Context)
-        self._transport = transport
-        # Set before spawning the reader: an eager task factory (3.12+,
-        # asyncio.eager_task_factory) runs the task synchronously inside
-        # create_task, so the reader's gate must already see started=True.
-        self._started = True
-        try:
-            # Bind the reader to *this* transport. A close()+start() restart
-            # from inside a handler swaps ``self._transport``; the stale reader
-            # must not resume against the new one (would race its recv).
-            self._reader = loop.create_task(self._read_loop_async(transport))
-        except BaseException:
-            # An installed task factory can refuse. Nothing may stay claimed:
-            # start() would no-op on the retry, over a live transport with no
-            # reader behind it.
-            self._started = False
-            self._transport = None
-            transport.close()
-            raise
+        self._connect_sub(
+            zmq.asyncio.Context, lambda t: loop.create_task(self._read_loop_async(t))
+        )
 
     def _start_gevent(self) -> None:
         import gevent
         import zmq.green
 
-        transport = self._connect_sub(zmq.green.Context)
-        self._transport = transport
-        self._started = True  # before spawn, mirroring _start_async
-        try:
-            self._reader = gevent.spawn(self._read_loop_gevent, transport)
-        except BaseException:
-            # Same rollback as _start_async's, and for the same reason: a
-            # refused spawn would otherwise leave start() to no-op on the retry
-            # over a live transport with no reader behind it.
-            self._started = False
-            self._transport = None
-            transport.close()
-            raise
+        self._connect_sub(
+            zmq.green.Context, lambda t: gevent.spawn(self._read_loop_gevent, t)
+        )
 
-    def _connect_sub(self, context_factory: Any) -> _internal.ZmqTransport:
+    def _connect_sub(self, context_factory: Any, start_reader: Callable) -> None:
         import zmq
 
-        return _internal.ZmqTransport.open(
+        transport = _internal.ZmqTransport.open(
             context_factory,
             zmq.SUB,
             self._addr,
@@ -418,6 +363,16 @@ class ProcessSubscriber(_PubSubBase):
                 (zmq.SUBSCRIBE, prefix.encode("utf-8")) for prefix in self._handlers
             ],
         )
+        # Before the reader: an eager task factory runs it inside create_task.
+        self._transport = transport
+        try:
+            self._reader = start_reader(transport)
+        except BaseException:
+            # A refused task or spawn leaves nothing claimed, or start() would
+            # no-op on the retry over a reader-less transport.
+            self._transport = None
+            transport.close()
+            raise
 
     def subscribe(self, topic_prefix: str, handler: Handler) -> None:
         """Register ``handler`` for topics starting with ``topic_prefix``.
@@ -430,7 +385,7 @@ class ProcessSubscriber(_PubSubBase):
 
         new_prefix = topic_prefix not in self._handlers
         self._handlers.setdefault(topic_prefix, []).append(handler)
-        if new_prefix and self._started and self._transport is not None:
+        if new_prefix and self._transport is not None:
             self._transport.sock.setsockopt(
                 zmq.SUBSCRIBE, topic_prefix.encode("utf-8")
             )
@@ -453,7 +408,7 @@ class ProcessSubscriber(_PubSubBase):
                 handlers.remove(handler)
         if not handlers:
             self._handlers.pop(topic_prefix, None)
-            if self._started and self._transport is not None:
+            if self._transport is not None:
                 import zmq
 
                 with contextlib.suppress(Exception):
@@ -484,12 +439,9 @@ class ProcessSubscriber(_PubSubBase):
         try:
             payload = self._serializer.loads(parts[1])
         except KeyboardInterrupt:
-            # The operator's, arriving while a legitimate payload is being
-            # reconstructed. Logging it as a bad payload absorbs Ctrl-C.
             raise
-        # BaseException otherwise: reconstruction runs the publisher's code, and
-        # one payload raising SystemExit would take the reader down — silently,
-        # in gevent, leaving a subscriber that still calls itself started.
+        # BaseException otherwise: unpickling runs the publisher's code, and a
+        # SystemExit from it must not take the reader down.
         except BaseException:
             log.exception("subscriber failed to deserialize topic %s", topic)
             return None
@@ -500,24 +452,20 @@ class ProcessSubscriber(_PubSubBase):
     async def _read_loop_async(self, transport: _internal.ZmqTransport) -> None:
         """Asyncio reader: dispatch messages to matched handlers.
 
-        ``transport`` is captured at task creation time so a close+restart
-        cycle leaves stale readers pointing at the already-closed one — their
-        recv fails immediately and they exit without touching the new one.
+        Bound to ``transport``, so after a close+restart a stale reader exits
+        without touching the new one.
         """
         sock = transport.sock
         try:
             while True:
-                # Check before each recv: close() or a close+start restart
-                # may have swapped ``self._transport`` while we were suspended
-                # in the previous gather() (pyzmq does not necessarily wake a
-                # pending recv future when the socket is closed, so we can't
-                # rely solely on recv raising).
-                if not self._started or transport is not self._transport:
+                # Checked before each recv, not left to recv raising: pyzmq
+                # need not wake a pending recv when the socket closes.
+                if transport is not self._transport:
                     return
                 try:
                     parts = await sock.recv_multipart()
                 except Exception:
-                    if not self._started or transport is not self._transport:
+                    if transport is not self._transport:
                         return
                     raise
                 matched = self._decode_and_match(parts)
@@ -532,16 +480,13 @@ class ProcessSubscriber(_PubSubBase):
                     return_exceptions=True,
                 )
                 for r in results:
-                    # The operator's interrupt is the one thing a handler may
-                    # not absorb on the host's behalf.
                     if isinstance(r, KeyboardInterrupt):
                         raise r
         except asyncio.CancelledError:
             pass
         except KeyboardInterrupt:
-            # Passed on, but not silently: a host that catches it and carries on
-            # would otherwise hold a subscriber that still calls itself started,
-            # over a dead reader and a live socket — and start() would no-op.
+            # Torn down first: a host that catches it and carries on would
+            # otherwise keep a dead subscriber that start() will not restart.
             self._self_destruct(transport)
             raise
         except Exception:
@@ -559,7 +504,7 @@ class ProcessSubscriber(_PubSubBase):
         sock = transport.sock
         try:
             while True:
-                if not self._started or transport is not self._transport:
+                if transport is not self._transport:
                     return
                 try:
                     if not sock.poll(100):
@@ -568,24 +513,18 @@ class ProcessSubscriber(_PubSubBase):
                 except gevent.GreenletExit:
                     return
                 except Exception:
-                    # Silence only when caused by close()/stale-transport;
-                    # otherwise fall through to ``_self_destruct`` so the
-                    # subscriber doesn't look alive with a dead reader.
-                    if not self._started or transport is not self._transport:
+                    # Silent only for a closed or stale transport.
+                    if transport is not self._transport:
                         return
                     raise
                 matched = self._decode_and_match(parts)
                 if matched is None:
                     continue
                 topic, payload, handlers = matched
-                # Spawned for concurrency, then waited for — the same shape as
-                # the asyncio reader's gather, and for a reason spawn-and-forget
-                # lost: a handler slower than the stream is what SUB's receive
-                # queue and PUB's high-water mark exist to answer, by dropping
-                # messages at the publisher. Draining ahead of the handlers
-                # defeats both, and turns a slow handler into unbounded live
-                # greenlets, each holding its payload. Errors are logged in
-                # _invoke_gevent, so joinall cannot raise.
+                # Spawned for concurrency, then waited for, like the asyncio
+                # gather: a slow handler must back up into SUB's queue and PUB's
+                # high-water mark, not pile up greenlets holding payloads.
+                # _invoke_gevent logs errors, so joinall cannot raise.
                 gevent.joinall(
                     [gevent.spawn(self._invoke_gevent, h, topic, payload)
                      for h in handlers]
@@ -600,20 +539,12 @@ class ProcessSubscriber(_PubSubBase):
             self._self_destruct(transport)
 
     def _self_destruct(self, transport: _internal.ZmqTransport) -> None:
-        """Reader is dying for an unrelated reason — tear our resources down so
-        the subscriber doesn't look alive while silently dropping messages.
-        The ``transport is self._transport`` guard skips stale readers left over
-        from a close+restart cycle (we'd otherwise close the *new* subscriber's
-        resources)."""
-        if transport is not self._transport or not self._started:
+        """Reader is dying: tear down so the subscriber does not look alive while
+        dropping messages. A stale reader's transport is not ours to close."""
+        if transport is not self._transport:
             return
-        # Snapshot first: it allocates its pair, and clearing the flag before
-        # a refused allocation left the transport attached behind
-        # _started=False — every later close returned without releasing it.
-        owned, _ = self._snapshot_owned()
-        self._started = False
-        if owned is not None:
-            owned.close()
+        self._transport = self._reader = None
+        transport.close()
 
     # ----- handler invocation -------------------------------------------
 
@@ -628,20 +559,16 @@ class ProcessSubscriber(_PubSubBase):
             if inspect.isawaitable(result):
                 await result
         except asyncio.CancelledError:
-            # Ours only. A cancellation aimed at this task is the loop shutting
-            # down; anything else is the handler's own leak, and isolating it is
-            # the whole point of running handlers separately.
+            # Ours (loop shutdown) only if requested; a leaked one is the
+            # handler's own failure.
             if task is None or task.cancelling():
                 raise
             log.exception("subscriber handler failed for topic %s", topic)
         except KeyboardInterrupt:
-            raise  # the operator's — see _invoke_gevent
+            raise
         except BaseException:
-            # BaseException, not Exception: SystemExit raised inside a task is
-            # re-raised into the event loop by Task.__step and unwinds
-            # asyncio.run, so a handler dependency calling sys.exit(2) would end
-            # the whole subscriber host — the opposite of what "an exception in
-            # one handler is logged but does not kill the reader" promises.
+            # BaseException: SystemExit in a task unwinds asyncio.run, ending
+            # the host over one handler.
             log.exception("subscriber handler failed for topic %s", topic)
         finally:
             if task is not None:
@@ -666,19 +593,11 @@ class ProcessSubscriber(_PubSubBase):
                 if inspect.iscoroutine(result):
                     with contextlib.suppress(Exception):
                         result.close()
-        except gevent.GreenletExit:
-            raise
-        except KeyboardInterrupt:
-            # The operator's, not the handler's. Measured: a real SIGINT is
-            # raised in whatever greenlet is running on the main OS thread, so
-            # it lands HERE rather than in the main greenlet, and catching it as
-            # a client failure is how Ctrl-C stops working.
+        except (gevent.GreenletExit, KeyboardInterrupt):
             raise
         except BaseException:
-            # BaseException, for the reason the asyncio side gives: gevent
-            # forwards a greenlet's SystemExit or KeyboardInterrupt to the main
-            # greenlet, which ends the process — so a handler dependency's
-            # sys.exit(2) took the subscriber host with it.
+            # BaseException: gevent forwards a greenlet's SystemExit to the
+            # main greenlet, ending the host over one handler.
             log.exception("subscriber handler failed for topic %s", topic)
         finally:
             self._handler_workers.discard(g)
@@ -688,26 +607,19 @@ class ProcessSubscriber(_PubSubBase):
     def _snapshot_owned(self) -> tuple[_internal.ZmqTransport | None, Any]:
         """Move the owned transport and reader off ``self`` so a concurrent
         start() can't have its fresh resources closed by us."""
-        # The pair is built BEFORE the stores: it is the one allocation here,
-        # and building it after detaching meant its MemoryError stranded a
-        # transport neither close() nor __del__ could reach any more.
+        # Built before the stores, so its allocation failing strands nothing.
         snapshot = (self._transport, self._reader)
         self._transport = None
         self._reader = None
         return snapshot
 
     async def _close_async(self) -> None:
-        if not self._started:
-            return
-        # Snapshot before the flag — see _self_destruct.
         transport, reader = self._snapshot_owned()
-        self._started = False
-        # Close the transport first. Any in-flight recv fails; the reader sees
-        # _started=False and exits cleanly. Avoid task.cancel() — it would
-        # propagate through asyncio.gather and cancel sibling handlers
-        # mid-execution when close() is called from inside a handler.
-        if transport is not None:
-            transport.close()
+        if transport is None:
+            return
+        # Close, don't cancel the reader: called from inside a handler, a
+        # cancel would propagate through gather into its sibling handlers.
+        transport.close()
         current = asyncio.current_task()
         if (
             reader is not None
@@ -715,22 +627,18 @@ class ProcessSubscriber(_PubSubBase):
             and current not in self._handler_workers
             and not reader.done()
         ):
-            # suppress(Exception), not BaseException: asyncio.wait never
-            # raises task failures, so anything wider could only swallow
-            # the closer's own CancelledError — the caller's cancellation.
+            # Not BaseException: asyncio.wait never raises task failures, so
+            # wider could only swallow the caller's own cancellation.
             with contextlib.suppress(Exception):
                 await asyncio.wait({reader}, timeout=2.0)
 
     def _close_gevent(self) -> None:
         import gevent
 
-        if not self._started:
-            return
-        # Snapshot before the flag — see _self_destruct.
         transport, reader = self._snapshot_owned()
-        self._started = False
-        if transport is not None:
-            transport.close()
+        if transport is None:
+            return
+        transport.close()
         current = gevent.getcurrent()
         if (
             reader is not None
@@ -738,10 +646,8 @@ class ProcessSubscriber(_PubSubBase):
             and current not in self._handler_workers
             and not reader.dead
         ):
-            # suppress(Exception), not BaseException: join(timeout=...) never
-            # raises its own timeout (gevent identity-checks its internal
-            # timer), so anything wider could only swallow a caller's
-            # enclosing gevent.Timeout or GreenletExit — their cancellation.
+            # Not BaseException: join(timeout=...) never raises its own
+            # timeout, so wider could only swallow a caller's Timeout or kill.
             with contextlib.suppress(Exception):
                 reader.join(timeout=2.0)
 

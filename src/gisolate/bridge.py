@@ -20,23 +20,18 @@ class ProcessBridge:
     Server mode: Listens for requests, executes functions locally (gevent).
     Client mode: Sends requests to server, awaits results (asyncio).
 
-    One bridge belongs to one thread. ``start()`` and ``close()`` carry no
-    synchronization, so a ``close()`` racing a ``start()`` across two native
-    threads can leave the closer holding the generation the starter published —
-    and no ordering of those two fixes it without a lock. That lock is not
-    offered because it would only be half of one: the ZMQ socket underneath is
-    not thread-safe either, and neither is the gevent greenlet nor the asyncio
-    task that drive it, so a bridge shared across threads is already outside
-    what any flag here could rescue. Concurrent ``call()`` from many coroutines
-    on the owning thread is supported and is what the send lock is for; see
+    One bridge belongs to one thread: ``start()`` and ``close()`` are
+    unsynchronized, and no lock is offered because neither the ZMQ socket nor
+    the greenlet or task driving it is thread-safe either. Concurrent ``call()``
+    from many coroutines on the owning thread is supported; see
     :class:`gisolate.ProcessProxy` when calls must come from several threads.
 
     Args:
         address: ``ipc://`` address (e.g., "ipc:///tmp/rpc.sock"). Any other
             transport is refused: the wire is unauthenticated pickle, so a
             ``tcp://`` server would run code for whoever can reach the port.
-        mode: ProcessBridge.Mode.SERVER or ProcessBridge.Mode.CLIENT — or the
-            string either one is worth, since the enum accepts it.
+        mode: ProcessBridge.Mode.SERVER or ProcessBridge.Mode.CLIENT, or its
+            string value.
     """
 
     class Mode(enum.StrEnum):
@@ -49,10 +44,8 @@ class ProcessBridge:
         if not address.startswith("ipc://"):
             raise ValueError(f"ProcessBridge supports ipc:// addresses only, got {address!r}")
         self._addr = address
-        # Normalised, because every dispatch below compares by identity: a
-        # plain ``"client"`` would otherwise fall through to the server branch
-        # and BIND — taking over the address a real server holds — and then
-        # fail inside call() on a send lock that was never created.
+        # Normalised: dispatch compares by identity, so a plain "client" would
+        # fall through to the server branch and BIND over a real server.
         self._mode = ProcessBridge.Mode(mode)
         self._started = False
         self._req_id = itertools.count()
@@ -96,54 +89,36 @@ class ProcessBridge:
         if not self._started or self._transport is None:
             self._start_client()
         elif self._loop is not None and self._loop is not loop:
-            # A second asyncio.run(), and nothing of the old generation carries
-            # over. pyzmq migrates the FD watcher but keeps ONE receive queue,
-            # so the previous reader's outstanding recv stays ahead of any new
-            # one and the reply is handed to a future belonging to a loop that
-            # will never run again — the call here times out although the server
-            # answered. Cancelling that reader does not help: its cancellation
-            # would be scheduled on the stopped loop. asyncio.Lock does not
-            # migrate either. Closing the transport is what clears the queue, so
-            # the client is rebuilt whole.
+            # A new loop (a second asyncio.run()): rebuild whole. pyzmq keeps
+            # one receive queue, so the dead loop's pending recv would take our
+            # reply; cancelling it would schedule on that dead loop, and the
+            # asyncio.Lock does not migrate either. Only a close clears the queue.
             self.close()
             self._start_client()
         elif self._reader_task is None or self._reader_task.done():
-            # Adopts a start() made before any loop ran (_loop still None):
-            # no reader has ever recv'd, so the socket carries no queue bound
-            # elsewhere, and THIS loop — the one consuming replies — is the
-            # generation's from here on.
+            # Adopts a start() made before any loop ran: no recv is queued
+            # elsewhere, so this loop takes the generation over.
             self._loop = loop
             self._reader_task = loop.create_task(
                 self._read_responses(self._transport)
             )
 
-        req_id = (next(self._req_id) & _workers.ID_MASK).to_bytes(8)
-        fut: asyncio.Future[tuple[bytes, bytes]] = (
-            asyncio.get_running_loop().create_future()
-        )
+        req_id = next(self._req_id).to_bytes(8)
+        fut: asyncio.Future[tuple[bytes, bytes]] = loop.create_future()
         self._pending[req_id] = fut
 
-        # Bound to THIS generation's transport, like _serve's. Under DEALER
-        # backpressure a send waits on the lock; a close()+start() in between
-        # has already told us our call failed, and reading self._transport at send
-        # time would put the callable on the new socket anyway — the server
-        # running it while we report a ConnectionError.
+        # Generation-bound: a close()+start() while we wait on the lock has
+        # already failed this call, and sending on the new socket would run it
+        # anyway.
         transport, send_lock = self._transport, self._send_lock
         try:
-            # The budget covers the send, not just the wait for a reply. A
-            # DEALER whose peer is absent queues until its high-water mark and
-            # then blocks in send_multipart — behind which every later call
-            # queues on the lock — so a timeout starting after the send bounded
-            # nothing in exactly the case it was for.
+            # The timeout covers the send too: with no peer, a DEALER blocks at
+            # its high-water mark, and every later call queues behind it.
             async with asyncio.timeout(timeout):
                 async with send_lock:
-                    # Re-checked inside the lock, because waiting for it is
-                    # where a close() lands: it detaches the generation and
-                    # releases the socket with it, so what we captured is a
-                    # transport whose sock is now None. The ConnectionError
-                    # close() already put on our reply future is the answer
-                    # this call is owed — nothing will read that future now, so
-                    # raise the same thing here.
+                    # Re-checked inside the lock, where a close() lands: our
+                    # transport's sock may be gone, and nothing will read the
+                    # ConnectionError close() put on our future.
                     if transport is None or transport is not self._transport:
                         raise ConnectionError("Bridge closed")
                     await transport.sock.send_multipart(
@@ -153,16 +128,10 @@ class ProcessBridge:
         except TimeoutError:
             raise TimeoutError(f"Timed out after {timeout}s") from None
         except asyncio.CancelledError:
-            # close() cancels the socket's pending send futures (pyzmq does it
-            # in Socket.close), so a call waiting out DEALER backpressure is
-            # cancelled by a bridge going away under it — while the
-            # ConnectionError close() put on its reply future goes unread.
-            # Cancellation aimed at OUR task must stay cancellation; the same
-            # distinction the asyncio worker draws, and by the same means —
-            # including its limit, which is asyncio's own: a caller that
-            # swallowed an earlier cancellation without calling uncancel()
-            # still counts as cancelled here, and gets the CancelledError this
-            # would otherwise have replaced.
+            # pyzmq's close() cancels pending sends, so a call blocked on
+            # backpressure is cancelled when the bridge closes under it. Ours
+            # or not is told as in the asyncio worker's handle() (a caller that
+            # swallowed an earlier cancel without uncancel() still counts).
             task = asyncio.current_task()
             if task is None or task.cancelling():
                 raise
@@ -173,21 +142,13 @@ class ProcessBridge:
         try:
             result = _internal.SmartPickle.loads(payload)
         except KeyboardInterrupt:
-            # The operator's, arriving while a legitimate reply is rebuilt.
-            # Reporting it as this one call's failure absorbs Ctrl-C for the
-            # whole application.
             raise
         except BaseException as e:
-            # Reconstruction runs the sender's code — a __setstate__, a reduce
-            # callable — so a reply whose unpickling raises SystemExit used to
-            # leave here as the CALLER's exit, past every `except Exception` it
-            # has. One bad reply is one failed call. `from None` because the
-            # cause is that same hostile object, and rendering it would run its
-            # __str__ in whatever prints the traceback.
+            # Unpickling runs the sender's code: a SystemExit from it is one
+            # failed call, not the caller's exit. ``from None``: rendering the
+            # cause would run that same object's __str__.
             log.warning("Failed to deserialize reply", exc_info=True)
-            raise _internal.ProcessError(
-                f"Bad response: {_internal.type_name(e)}"
-            ) from None
+            raise _internal.ProcessError(f"Bad response: {type(e).__name__}") from None
         if status != _workers.OK:
             if tb := _internal.remote_traceback(result):
                 log.error(f"Remote traceback:\n{tb}")
@@ -195,12 +156,8 @@ class ProcessBridge:
         return result
 
     async def _read_responses(self, transport: _internal.ZmqTransport) -> None:
-        """Single reader task: dispatch responses to pending futures.
-
-        Bound to the transport it started on, like every other loop here: a
-        close+start in between must not leave this one recv-ing on the socket
-        the new generation just published.
-        """
+        """Single reader task: dispatch responses to pending futures until
+        ``transport`` is no longer the published generation."""
         sock = transport.sock
         try:
             while True:
@@ -228,18 +185,14 @@ class ProcessBridge:
         transport = _internal.ZmqTransport.open(
             zmq_mod.Context, zmq_mod.ROUTER, self._addr, bind=True
         )
-        # Published only once the transport is really ours: close() and __del__
-        # both gate teardown on ``_started``, so a bridge that set it first
-        # would, after a failed setup, tear down state it never acquired — and
-        # skip the retry, since close() flips the flag on its way out.
+        # Published only once the transport is ours: close() and __del__ gate
+        # teardown on ``_started``.
         self._transport = transport
         self._started = True
         try:
             self._server_greenlet = gevent.spawn(self._serve, transport)
         except BaseException:
-            # A spawn can refuse. Nothing may stay claimed: start() would no-op
-            # on the retry, over a bound socket with no server behind it — the
-            # same rollback the client's task creation has.
+            # A refused spawn leaves nothing claimed, or start() no-ops on retry.
             self._started = False
             self._transport = None
             transport.close()
@@ -249,22 +202,15 @@ class ProcessBridge:
         """Initialize client (asyncio DEALER socket + reader task)."""
         import zmq.asyncio
 
-        # Asked before anything is allocated — but a missing loop is not
-        # refused: 0.2.26 allowed start() outside any running loop, the policy
-        # loop driven with run_until_complete afterwards. The reader is
-        # DEFERRED instead: call() is a coroutine, so it always runs inside
-        # some running loop, and building the reader there — never here, where
-        # ensure_future on 3.12/3.13 would put it on a dormant policy loop that
-        # never runs it — is what keeps a live server's replies consumed.
+        # No running loop is allowed (start() before run_until_complete): the
+        # reader is then deferred to call(), which always runs in one, rather
+        # than put on a policy loop that may never run it.
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             loop = None
 
-        # The lock is built BEFORE the transport: it is an allocation, and a
-        # refusal after the open published the transport left it live behind
-        # _started=False — close() and __del__ skipped it, and a retried
-        # start() overwrote the only reference.
+        # The lock is built before the transport, so its failure cannot leak one.
         send_lock = asyncio.Lock()
         transport = _internal.ZmqTransport.open(
             zmq.asyncio.Context, zmq.DEALER, self._addr, bind=False
@@ -274,11 +220,8 @@ class ProcessBridge:
         reader = None
         if loop is not None:
             try:
-                # Published first: with an eager task factory the reader runs
-                # inside create_task and must already see the transport. If it
-                # raises instead — an installed factory can refuse — nothing
-                # may stay claimed, or start() would no-op on the retry over a
-                # live transport nobody can reach.
+                # Published first: an eager task factory runs the reader inside
+                # create_task. A refusing factory rolls back, as in _start_server.
                 reader = loop.create_task(self._read_responses(transport))
             except BaseException:
                 self._transport = self._send_lock = None
@@ -297,11 +240,17 @@ class ProcessBridge:
 
             group = gevent.pool.Group()
             send_lock = gevent.lock.Semaphore()
-            # Bound to THIS generation. A handler that outlives close() —
-            # client code catching the GreenletExit below can — would otherwise
-            # send on whatever socket a later start() installed, holding a send
-            # lock that generation's handlers know nothing about.
+            # Generation-bound: a handler outliving close() must not send on a
+            # later start()'s socket.
             sock = transport.sock
+
+            def send(identity: bytes, req_id: bytes, ok: bool, data: Any) -> None:
+                resp, ok = _workers.safe_dumps(data, ok)
+                with send_lock:
+                    with contextlib.suppress(zmq_mod.ZMQError):
+                        sock.send_multipart(
+                            [identity, req_id, _workers.OK if ok else _workers.ERR, resp]
+                        )
 
             def _handle(identity: bytes, req_id: bytes, payload: bytes) -> None:
                 import traceback
@@ -311,29 +260,15 @@ class ProcessBridge:
                     data = func(*args, **kwargs)
                     ok = True
                 except KeyboardInterrupt:
-                    # The operator's, not the bridged function's. Measured: a
-                    # real SIGINT is raised in whatever greenlet runs on the
-                    # main OS thread, so it lands here rather than in the main
-                    # greenlet.
                     raise
-                # BaseException too: a bridged function raising GreenletExit
-                # ends this greenlet the way a normal return does, so the
-                # caller was told nothing at all and waited out its own timeout
-                # instead.
+                # BaseException: a GreenletExit raised by func would otherwise
+                # end this greenlet like a return, with no reply.
                 except BaseException as exc:
                     data = _internal.wrap_exception(exc, traceback.format_exc())
                     ok = False
-                resp, ok = _workers.safe_dumps(data, ok)
-                with send_lock:
-                    with contextlib.suppress(zmq_mod.ZMQError):
-                        sock.send_multipart(
-                            [identity, req_id, _workers.OK if ok else _workers.ERR, resp]
-                        )
+                send(identity, req_id, ok, data)
         except BaseException:
-            # The prelude allocates — a group, a semaphore, the handler's own
-            # function object — and a refusal here died with _started still
-            # true over the bound transport: start() no-opped for good. Same
-            # release the loop's own failure gets.
+            # A failing prelude releases the claim, as the loop's failure does.
             if transport is self._transport:
                 self._started = False
                 self._transport = None
@@ -342,11 +277,8 @@ class ProcessBridge:
 
         reclaim = False
         try:
-            # Bound like every other loop in this package: it stops when it
-            # stops being the published generation. close() detaches
-            # ``_transport`` before it yields, so no old loop can outlive its
-            # closer — and no shared flag is needed that a concurrent start()
-            # could clear under it.
+            # Generation-bound: close() detaches ``_transport`` before it
+            # yields, so no old loop outlives its closer.
             while transport is self._transport:
                 if not sock.poll(100):
                     continue
@@ -359,33 +291,16 @@ class ProcessBridge:
                 try:
                     group.spawn(_handle, identity, req_id, payload)
                 except (KeyboardInterrupt, gevent.GreenletExit):
-                    # The operator's, and close()'s kill: both are aimed at this
-                    # loop, not at the request.
                     raise
                 except BaseException as exc:
-                    # One request's failure, not the server's: a spawn the hub
-                    # refuses used to end this loop while _started stayed true
-                    # over a bound socket, so start() no-opped and every later
-                    # caller timed out. The caller of THIS one is owed an answer
-                    # like any other — under the send lock, because a handler
-                    # may be mid-send: a green multipart send yields between
-                    # frames, and interleaving ours corrupts both replies.
-                    resp, _ok = _workers.safe_dumps(
-                        _internal.wrap_exception(exc), False
-                    )
-                    with send_lock:
-                        with contextlib.suppress(zmq_mod.ZMQError):
-                            sock.send_multipart(
-                                [identity, req_id, _workers.ERR, resp]
-                            )
+                    # One request's failure, not the server's. Answered under
+                    # the send lock: a green multipart send yields between
+                    # frames, and interleaving would corrupt both replies.
+                    send(identity, req_id, False, _internal.wrap_exception(exc))
         except BaseException:
-            # A real mid-serve failure — a ZMQError out of poll, an allocation
-            # refused while receiving — and nothing will serve this generation
-            # again. Left claimed, start() no-ops over a bound socket and every
-            # later caller times out; the claim is released so a retry can
-            # rebuild, while the raise stays loud in gevent's unhandled-greenlet
-            # report. Guarded, because close()'s kill lands after IT detached
-            # the generation: the teardown is then the closer's, not ours.
+            # A real mid-serve failure: release the claim so start() can
+            # rebuild, and stay loud. Guarded: after close()'s kill the
+            # generation is already detached and the teardown is the closer's.
             if transport is self._transport:
                 reclaim = True
                 self._started = False
@@ -395,17 +310,9 @@ class ProcessBridge:
             try:
                 group.join(timeout=6)
             finally:
-                # Then stop whatever is left. Unlike the worker loops, this
-                # greenlet is not followed by the process exiting: close()
-                # returns to a caller that considers the bridge done, and a
-                # handler still looping would go on running its side effects for
-                # the life of the process. Nested, because close() kills this
-                # greenlet after two seconds — cutting the join short is exactly
-                # the case where handlers are still running. Blocking, briefly:
-                # kill() only SCHEDULES the GreenletExit, so close() could
-                # return — and its caller move on — while a handler was still
-                # unwinding through its own finally. Same shape as the gevent
-                # worker's teardown; measured not to raise on expiry.
+                # Kill the stragglers, as the gevent worker's teardown does: no
+                # process exit follows close(). Nested, since close()'s kill
+                # can cut the join short.
                 try:
                     group.kill(block=True, timeout=1)
                 finally:
@@ -416,28 +323,15 @@ class ProcessBridge:
         """Cleanup resources. Idempotent."""
         if not self._started:
             return
-        # Every allocation first — the replacement dict AND the error the
-        # pending futures get — before the claim below, let alone the
-        # detaches: raising after either left a live transport behind a flag
-        # already cleared — no later close() or __del__ would come back for
-        # it — or detached futures whose callers waited out their timeouts.
+        # Allocate everything first: a failure after the claim below would
+        # strand the transport or the waiters. No await until the detach.
         fresh: dict[bytes, Any] = {}
         closed_error = ConnectionError("Bridge closed")
-        # The waiter list too: iterating the detached dict builds a view and
-        # an iterator, and a refusal there left the old futures uncompleted —
-        # their callers waiting out full RPC timeouts. Nothing new can join
-        # _pending between here and the detach below: this thread owns the
-        # loop, and there is no await in between.
         waiters = list(self._pending.values())
-        # Claimed before anything is torn down, not after: joining the server
-        # greenlet switches, and a second closer that got in behind us would
-        # otherwise wait on that same greenlet and then read ``.dead`` off the
-        # None the first one left in its place.
+        # Claimed and detached before anything switches (the join does), and
+        # never read off ``self`` again: a second closer or a rebuilding
+        # start() may get in behind us.
         self._started = False
-        # Detached up front, and never read off ``self`` again: waiting for the
-        # server greenlet switches, and whoever gets in behind us — a second
-        # closer, or a start() rebuilding the bridge — leaves these fields
-        # holding a generation that is not the one we are tearing down.
         transport, self._transport = self._transport, None
         greenlet, self._server_greenlet = self._server_greenlet, None
         reader, self._reader_task = self._reader_task, None
@@ -445,13 +339,8 @@ class ProcessBridge:
 
         try:
             if reader is not None and not reader.done():
-                # Suppressed, because a reader belonging to a loop that has
-                # since closed cannot be cancelled: the cancellation would be
-                # scheduled there, and cancel() raises "Event loop is closed"
-                # instead — failing the very call that came to rebuild the
-                # client. Closing the transport below is what actually retires
-                # that reader, and the only thing that clears pyzmq's receive
-                # queue in any case.
+                # A reader on a closed loop raises on cancel(); closing the
+                # transport below is what retires it anyway.
                 try:
                     reader.cancel()
                 except RuntimeError:
@@ -460,12 +349,7 @@ class ProcessBridge:
             while waiters:
                 fut = waiters.pop()
                 if not fut.done():
-                    # Contained for the reader's reason one line up: a future
-                    # belonging to a loop that has closed cannot be completed —
-                    # set_exception schedules its callbacks there and raises
-                    # "Event loop is closed". Its waiter went with that loop;
-                    # what must not happen is the failure taking down the call
-                    # that came to rebuild the client.
+                    # Likewise on a closed loop; its waiter went with it.
                     try:
                         fut.set_exception(closed_error)
                     except RuntimeError:
@@ -477,9 +361,7 @@ class ProcessBridge:
                     if not greenlet.dead:
                         greenlet.kill(block=True, timeout=1)
         finally:
-            # From a finally: the join switches, so a caller's enclosing
-            # gevent.Timeout can land inside it — and having claimed the flag,
-            # we are the only closer left, so neither a later close() nor
-            # __del__ would come back for this transport.
+            # In a finally: a Timeout can land in the join, and no later
+            # close() or __del__ comes back for this transport.
             if transport is not None:
                 transport.close()

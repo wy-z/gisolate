@@ -4,7 +4,7 @@ import contextlib
 import os
 import pathlib
 import time
-
+from typing import Any
 
 from gisolate import _workers
 from gisolate._internal import SmartPickle
@@ -12,6 +12,56 @@ from gisolate._workers import (ERR, OK, SHUTDOWN, _malformed, safe_close,
                                safe_dumps)
 
 from .helpers import ExitsOnSecondPickle, FailsToSerializeHostilely
+
+
+@contextlib.contextmanager
+def _raw_worker(factory, *, max_concurrency=None, use_asyncio=False):
+    """A worker serving ``factory`` in THIS process, and a DEALER speaking the
+    raw protocol to it: yields ``(worker, client)``. The gevent worker runs in
+    a greenlet; the asyncio one in a native thread, which nothing can kill, so
+    a test that starts one shuts it down itself."""
+    import tempfile
+    import uuid
+
+    import dill
+    import gevent
+    import gevent.monkey
+    import zmq.green
+
+    from gisolate._workers import WorkerConfig, asyncio_worker, gevent_worker
+
+    addr = f"ipc://{tempfile.gettempdir()}/gi-raw-{uuid.uuid4().hex[:8]}.sock"
+    path = addr.removeprefix("ipc://")
+    cfg = WorkerConfig(
+        ipc_addr=addr,
+        factory_bytes=dill.dumps(factory),
+        max_concurrency=max_concurrency,
+    )
+    worker: Any
+    if use_asyncio:
+        Thread = gevent.monkey.get_original("threading", "Thread")
+        worker = Thread(target=asyncio_worker, args=(cfg,), daemon=True)
+        worker.start()
+    else:
+        worker = gevent.spawn(gevent_worker, cfg, {})
+    # Bound before the client socket exists, so a test recording sockets sees
+    # the worker's ROUTER first.
+    for _ in range(200):
+        if os.path.exists(path):
+            break
+        gevent.sleep(0.05)
+    ctx = zmq.green.Context()
+    client = ctx.socket(zmq.DEALER)
+    try:
+        client.connect(addr)
+        yield worker, client
+    finally:
+        client.close(linger=0)
+        ctx.term()
+        if not use_asyncio:
+            worker.kill(block=True, timeout=5)
+        with contextlib.suppress(OSError):
+            os.unlink(path)
 
 
 class TestSafeClose:
@@ -36,9 +86,8 @@ class TestSafeClose:
         safe_close(BadClient())  # should not raise
 
     def test_looking_the_method_up_raises(self):
-        """The lookup is the client's code too — a __getattr__ or a property
-        runs here. Outside the guard, a SystemExit from it left serve() instead
-        of staying the client's own cleanup decision."""
+        """The lookup is the client's code too (__getattr__, property): a SystemExit
+        from it must stay the client's cleanup decision, not leave serve()."""
 
         class HostileLookup:
             def __getattr__(self, name):
@@ -49,10 +98,8 @@ class TestSafeClose:
 
 class TestSafeDumpsBaseException:
     def test_a_base_exception_from_serialization_becomes_a_reply(self):
-        """Last step before a reply goes on the wire. A __reduce__ raising a
-        BaseException — or a SIGINT landing here — used to kill the handler
-        with nothing sent, and in the asyncio worker a SystemExit escaping a
-        task takes the whole worker down."""
+        """Last step before a reply goes on the wire: a __reduce__ raising a
+        BaseException must not kill the handler with nothing sent."""
 
         class Hostile:
             def __reduce__(self):
@@ -63,11 +110,9 @@ class TestSafeDumpsBaseException:
         assert isinstance(payload, bytes) and payload
 
     def test_a_reply_that_cannot_be_serialized_either_still_becomes_one(self):
-        """The error reply is serialized a SECOND time, outside the guard that
-        made the first one safe. wrap_exception only proves the exception
-        pickles ONCE — a reducer that answers differently on the next call, or
-        a MemoryError on a large error object, escaped from there and killed
-        the handler with nothing sent."""
+        """The error reply is serialized a SECOND time, outside the guard that made
+        the first safe: a reducer answering differently, or a MemoryError, must not
+        kill the handler with nothing sent."""
         ExitsOnSecondPickle.calls = 0
 
         payload, ok = safe_dumps(FailsToSerializeHostilely(), True)
@@ -77,8 +122,8 @@ class TestSafeDumpsBaseException:
 
 class TestMalformedRequest:
     def test_an_unprintable_parse_failure_still_becomes_a_reply(self):
-        """_malformed runs in the request loop, and repr() is the client's code
-        as much as str() is: letting it out ends the worker for every client."""
+        """_malformed runs in the request loop and repr() is the client's code: it
+        must not end the worker for every client."""
 
         class Unprintable(Exception):
             def __repr__(self):
@@ -91,22 +136,14 @@ class TestMalformedRequest:
 
 class TestTeardownOutlivesTheClient:
     def test_a_close_that_raises_still_releases_the_transport(self, monkeypatch):
-        """The client's close() is the last user code the worker runs. Under
-        serve() no process exit follows it, so a BaseException escaping it —
-        an expiring shutdown hook — stranded the ROUTER socket and its context
-        on a host that goes on to restart the worker."""
-        import tempfile
-        import uuid
-
-        import dill
+        """The client's close() is the last user code the worker runs: a
+        BaseException escaping it (an expiring hook) must not strand the ROUTER and
+        its context on a host that restarts the worker."""
         import gevent
         import zmq.green
 
-        from gisolate._workers import WorkerConfig, gevent_worker
-
         from .helpers import unclosable_factory
 
-        addr = f"ipc://{tempfile.gettempdir()}/gi-worker-{uuid.uuid4().hex}.sock"
         sockets = []
         real_socket = zmq.green.Context.socket
 
@@ -116,76 +153,32 @@ class TestTeardownOutlivesTheClient:
             return sock
 
         monkeypatch.setattr(zmq.green.Context, "socket", recording)
-        worker = gevent.spawn(
-            gevent_worker,
-            WorkerConfig(ipc_addr=addr, factory_bytes=dill.dumps(unclosable_factory)),
-            {},
-        )
-        try:
-            for _ in range(100):
-                if sockets and os.path.exists(addr.removeprefix("ipc://")):
-                    break
-                gevent.sleep(0.05)
-            assert sockets, "worker never opened its socket"
+        with _raw_worker(unclosable_factory) as (worker, client):
+            # One real call first: the client is built lazily, and a worker
+            # that never built one has nothing to close.
+            req = SmartPickle.dumps(("ping", (), {}, time.monotonic() + 10))
+            client.send_multipart([(1).to_bytes(8), req])
+            assert client.poll(10_000), "worker never replied"
+            reply = client.recv_multipart()
+            assert reply[1] == OK and SmartPickle.loads(reply[2]) == "pong"
 
-            ctx = zmq.green.Context()
-            client = ctx.socket(zmq.DEALER)
-            try:
-                client.connect(addr)
-                # One real call first: the client is built lazily, and a worker
-                # that never built one has nothing to close.
-                req = SmartPickle.dumps(("ping", (), {}, time.monotonic() + 10))
-                client.send_multipart([(1).to_bytes(8), req])
-                assert client.poll(10_000), "worker never replied"
-                reply = client.recv_multipart()
-                assert reply[1] == OK and SmartPickle.loads(reply[2]) == "pong"
-
-                client.send_multipart([b"0", SHUTDOWN])
-                worker.join(timeout=10)
-            finally:
-                client.close(linger=0)
-                ctx.term()
-
+            client.send_multipart([b"0", SHUTDOWN])
+            worker.join(timeout=10)
             assert worker.dead
             assert isinstance(worker.exception, gevent.Timeout)  # close() escaped
             assert sockets[0].closed, "the worker's ROUTER was left open"
-        finally:
-            worker.kill(block=True, timeout=5)
-            with contextlib.suppress(OSError):
-                os.unlink(addr.removeprefix("ipc://"))
 
 
 class TestStragglingHandlers:
     def test_a_handler_outliving_the_join_is_stopped(self, monkeypatch):
-        """The worker loop is not followed by a process exit under serve(): a
-        handler still running when it returns holds the old client and goes on
-        producing side effects for a host that has already moved on."""
-        import tempfile
-        import uuid
-
-        import dill
+        """A handler still running when the worker loop returns must be killed: under
+        serve() no process exit follows."""
         import gevent
-        import zmq.green
-
-        from gisolate._workers import WorkerConfig, gevent_worker
 
         from .helpers import _worker_ticks, ticker_factory
 
         monkeypatch.setattr(_workers, "_HANDLER_DRAIN_GRACE", 0.5)
-        addr = f"ipc://{tempfile.gettempdir()}/gi-worker-{uuid.uuid4().hex}.sock"
-        worker = gevent.spawn(
-            gevent_worker,
-            WorkerConfig(ipc_addr=addr, factory_bytes=dill.dumps(ticker_factory)),
-            {},
-        )
-        ctx = zmq.green.Context()
-        client = ctx.socket(zmq.DEALER)
-        try:
-            for _ in range(100):
-                if os.path.exists(addr.removeprefix("ipc://")):
-                    break
-                gevent.sleep(0.05)
-            client.connect(addr)
+        with _raw_worker(ticker_factory) as (worker, client):
             # A deadline far past the worker's own join, so only the
             # kill after it can end this call.
             req = SmartPickle.dumps(("tick_forever", (), {}, time.monotonic() + 120))
@@ -203,44 +196,16 @@ class TestStragglingHandlers:
             settled = len(_worker_ticks)
             gevent.sleep(0.3)
             assert len(_worker_ticks) == settled, "the handler outlived the worker"
-        finally:
-            worker.kill(block=True, timeout=5)
-            client.close(linger=0)
-            ctx.term()
-            with contextlib.suppress(OSError):
-                os.unlink(addr.removeprefix("ipc://"))
 
     def test_the_client_closes_only_after_the_stragglers_unwind(self, monkeypatch):
-        """kill() SCHEDULES the GreenletExit; it does not deliver it. Closing
-        the client in the next statement therefore ran the client's own close()
-        while a handler was still in its finally — cleaning up against the
-        object being closed."""
-        import tempfile
-        import uuid
-
-        import dill
+        """kill() SCHEDULES the GreenletExit: the client's close() must not run
+        while a handler is still in its finally."""
         import gevent
-        import zmq.green
-
-        from gisolate._workers import WorkerConfig, gevent_worker
 
         from .helpers import _unwind_order, unwind_order_factory
 
         monkeypatch.setattr(_workers, "_HANDLER_DRAIN_GRACE", 0.5)
-        addr = f"ipc://{tempfile.gettempdir()}/gi-unwind-{uuid.uuid4().hex[:8]}.sock"
-        worker = gevent.spawn(
-            gevent_worker,
-            WorkerConfig(ipc_addr=addr, factory_bytes=dill.dumps(unwind_order_factory)),
-            {},
-        )
-        ctx = zmq.green.Context()
-        client = ctx.socket(zmq.DEALER)
-        try:
-            for _ in range(200):
-                if os.path.exists(addr.removeprefix("ipc://")):
-                    break
-                gevent.sleep(0.05)
-            client.connect(addr)
+        with _raw_worker(unwind_order_factory) as (worker, client):
             # Past the worker's own join, so only the kill ends it.
             req = SmartPickle.dumps(("wait_forever", (), {}, time.monotonic() + 120))
             client.send_multipart([(1).to_bytes(8), req])
@@ -251,29 +216,17 @@ class TestStragglingHandlers:
             assert worker.dead
 
             assert _unwind_order == ["handler", "close"], _unwind_order
-        finally:
-            worker.kill(block=True, timeout=5)
-            client.close(linger=0)
-            ctx.term()
-            with contextlib.suppress(OSError):
-                os.unlink(addr.removeprefix("ipc://"))
 
-    def test_a_worker_killed_mid_join_still_releases_the_transport(self):
-        """The teardown join is a switch point, and under serve() nothing
-        follows this loop: a host killing the greenlet it ran serve() in left
-        the ROUTER and its context open, with peers still connected."""
-        import tempfile
-        import uuid
-
-        import dill
+    def test_a_worker_killed_mid_join_still_releases_the_transport(
+        self, monkeypatch
+    ):
+        """The teardown join is a switch point: a host killing the serve() greenlet
+        must not leave the ROUTER and context open."""
         import gevent
         import zmq.green
 
-        from gisolate._workers import WorkerConfig, gevent_worker
-
         from .helpers import _worker_ticks, ticker_factory
 
-        addr = f"ipc://{tempfile.gettempdir()}/gi-worker-{uuid.uuid4().hex}.sock"
         sockets = []
         real_socket = zmq.green.Context.socket
 
@@ -282,25 +235,8 @@ class TestStragglingHandlers:
             sockets.append(sock)
             return sock
 
-        zmq.green.Context.socket = recording
-        try:
-            worker = gevent.spawn(
-                gevent_worker,
-                WorkerConfig(ipc_addr=addr, factory_bytes=dill.dumps(ticker_factory)),
-                {},
-            )
-            for _ in range(100):
-                if sockets and os.path.exists(addr.removeprefix("ipc://")):
-                    break
-                gevent.sleep(0.05)
-            assert sockets, "worker never opened its socket"
-        finally:
-            zmq.green.Context.socket = real_socket
-
-        ctx = zmq.green.Context()
-        client = ctx.socket(zmq.DEALER)
-        try:
-            client.connect(addr)
+        monkeypatch.setattr(zmq.green.Context, "socket", recording)
+        with _raw_worker(ticker_factory) as (worker, client):
             # A call that never returns, so SHUTDOWN leaves the loop waiting in
             # its join — where the kill below lands.
             before = len(_worker_ticks)
@@ -323,120 +259,24 @@ class TestStragglingHandlers:
                     break
                 gevent.sleep(0.05)
             assert sockets[0].closed, "the worker's ROUTER was left open"
-        finally:
-            worker.kill(block=True, timeout=5)
-            client.close(linger=0)
-            ctx.term()
-            with contextlib.suppress(OSError):
-                os.unlink(addr.removeprefix("ipc://"))
-
-
-class TestAsyncioWorkerReturns:
-    def test_a_build_that_never_finishes_does_not_hold_the_worker(self, monkeypatch):
-        """The build is shielded, so it is never cancelled — an ordinary async
-        connect() waiting on something that never arrives is not the
-        swallow-your-cancellation case, and an unbounded teardown join means
-        serve() never returns at all. A spawned child hides this: its parent
-        terminates it either way."""
-        import tempfile
-        import uuid
-
-        import dill
-        import gevent
-        import gevent.monkey
-        import zmq.green
-
-        from gisolate._workers import WorkerConfig, asyncio_worker
-
-        from .helpers import never_connects_factory
-
-        monkeypatch.setattr(_workers, "_HANDLER_DRAIN_GRACE", 0.5)
-        monkeypatch.setattr(_workers, "_BUILD_DRAIN_GRACE", 0.5)
-        Thread = gevent.monkey.get_original("threading", "Thread")
-        addr = f"ipc://{tempfile.gettempdir()}/gi-async-{uuid.uuid4().hex[:8]}.sock"
-        worker = Thread(
-            target=asyncio_worker,
-            args=(
-                WorkerConfig(
-                    ipc_addr=addr, factory_bytes=dill.dumps(never_connects_factory)
-                ),
-            ),
-            daemon=True,
-        )
-        worker.start()
-        ctx = zmq.green.Context()
-        client = ctx.socket(zmq.DEALER)
-        try:
-            for _ in range(200):
-                if os.path.exists(addr.removeprefix("ipc://")):
-                    break
-                gevent.sleep(0.05)
-            assert os.path.exists(addr.removeprefix("ipc://")), "worker never bound"
-            client.connect(addr)
-            # A call that starts the build and then gives up on it.
-            req = SmartPickle.dumps(("ping", (), {}, time.monotonic() + 0.3))
-            client.send_multipart([(1).to_bytes(8), req])
-            assert client.poll(10_000), "worker never replied"
-            client.recv_multipart()
-
-            client.send_multipart([b"0", SHUTDOWN])
-            deadline = time.monotonic() + 25
-            while worker.is_alive() and time.monotonic() < deadline:
-                gevent.sleep(0.1)
-            assert not worker.is_alive(), "the worker never returned"
-        finally:
-            client.close(linger=0)
-            ctx.term()
-            with contextlib.suppress(OSError):
-                os.unlink(addr.removeprefix("ipc://"))
 
 
 class TestBuildCancelledAtTeardown:
     def test_close_never_precedes_the_connect_it_would_release(self, tmp_path, monkeypatch):
-        """Past the teardown join, asyncio.run cancels the build — but off_loop
-        runs a synchronous connect where cancellation does not reach. Treating
-        that cancellation as a failed connect closed the client before it had
-        anything to release, and the fd its thread went on to open was left
-        with a close that had already happened."""
+        """Past the teardown join asyncio.run cancels the build, but off_loop's
+        synchronous connect keeps running: that cancellation must not be treated as
+        a failed connect, or the fd it then opens is left unclosed."""
         import functools
-        import tempfile
-        import uuid
 
-        import dill
         import gevent
-        import gevent.monkey
-        import zmq.green
-
-        from gisolate._workers import WorkerConfig, asyncio_worker
 
         from .helpers import late_connect_factory
 
         monkeypatch.setattr(_workers, "_HANDLER_DRAIN_GRACE", 0.5)
         monkeypatch.setattr(_workers, "_BUILD_DRAIN_GRACE", 0.5)
-        Thread = gevent.monkey.get_original("threading", "Thread")
         marker = tmp_path / "events.txt"
-        addr = f"ipc://{tempfile.gettempdir()}/gi-late-{uuid.uuid4().hex[:8]}.sock"
-        worker = Thread(
-            target=asyncio_worker,
-            args=(
-                WorkerConfig(
-                    ipc_addr=addr,
-                    factory_bytes=dill.dumps(
-                        functools.partial(late_connect_factory, str(marker), 3.0)
-                    ),
-                ),
-            ),
-            daemon=True,
-        )
-        worker.start()
-        ctx = zmq.green.Context()
-        client = ctx.socket(zmq.DEALER)
-        try:
-            for _ in range(200):
-                if os.path.exists(addr.removeprefix("ipc://")):
-                    break
-                gevent.sleep(0.05)
-            client.connect(addr)
+        factory = functools.partial(late_connect_factory, str(marker), 3.0)
+        with _raw_worker(factory, use_asyncio=True) as (worker, client):
             req = SmartPickle.dumps(("ping", (), {}, time.monotonic() + 0.3))
             client.send_multipart([(1).to_bytes(8), req])
             assert client.poll(10_000), "worker never replied"
@@ -453,20 +293,13 @@ class TestBuildCancelledAtTeardown:
             # empty marker from passing.
             events = marker.read_text().split() if marker.exists() else []
             assert events == ["connected"], f"closed before connecting: {events}"
-        finally:
-            client.close(linger=0)
-            ctx.term()
-            with contextlib.suppress(OSError):
-                os.unlink(addr.removeprefix("ipc://"))
 
 
 class TestClientExitOnClose:
     def test_it_does_not_end_the_serve_host(self):
-        """A client calling sys.exit(2) in its own cleanup is that client's
-        decision. Under serve() the worker had already released everything, and
-        letting it out ended a host that an `except Exception` restart loop
-        could not even catch. Run in a child, because without the fix the
-        SystemExit escapes to whatever process runs it."""
+        """A client calling sys.exit(2) in its own cleanup is its own decision and
+        must not end the serve() host. Run in a child, since failure escapes to
+        whoever runs it."""
         import subprocess
         import sys
         import tempfile
@@ -524,19 +357,21 @@ class TestClientExitOnClose:
         assert "HOST SURVIVED" in proc.stdout, (proc.returncode, proc.stderr[-800:])
 
 
-class TestHandlersStopBeforeDispose:
-    def test_no_call_runs_after_the_client_is_closed(self, tmp_path):
-        """The teardown's wait for the build can complete it — and the
-        shield's wake was registered before that wait's, so a handler parked
-        on the build resumes AHEAD of teardown and submits the very call
-        shutdown exists to prevent, into an object _dispose is about to
-        close. Handlers are cancelled BEFORE the build wait instead.
+class TestAsyncioTeardown:
+    def test_teardown_bounds_the_build_and_never_calls_a_closing_client(
+        self, tmp_path
+    ):
+        """Two teardowns of the asyncio worker, run in a child with no monkey
+        patching (the worker's real shape: in a patched host executor threads are
+        greenlets nothing drives). Every witness is asserted PRESENT so an empty
+        marker or an early failure cannot pass.
 
-        Run in a child with no monkey patching — the worker's real shape. In
-        a patched host the executor's threads are greenlets nothing drives,
-        so the schedule never happens there and the old in-process version of
-        this test passed vacuously; "closed" is asserted PRESENT so an empty
-        marker can never pass again."""
+        drain: handlers parked on the build are cancelled BEFORE the build wait,
+        else one resumes ahead of teardown and submits a call into an object
+        _dispose is about to close.
+
+        never: the build is shielded and never cancelled, so an ordinary async
+        connect() that never completes must not make the teardown join unbounded."""
         import subprocess
         import sys
         import tempfile
@@ -544,10 +379,14 @@ class TestHandlersStopBeforeDispose:
         import uuid
 
         marker = tmp_path / "events.txt"
-        addr = f"ipc://{tempfile.gettempdir()}/gi-drain-{uuid.uuid4().hex[:8]}.sock"
+        addrs = [
+            f"ipc://{tempfile.gettempdir()}/gi-drain-{uuid.uuid4().hex[:8]}.sock"
+            for _ in range(2)
+        ]
         script = textwrap.dedent(
             f"""
             import functools
+            import os
             import threading
             import time
 
@@ -557,34 +396,41 @@ class TestHandlersStopBeforeDispose:
             from gisolate import _workers
             from gisolate._internal import SmartPickle
             from gisolate._workers import SHUTDOWN, WorkerConfig, asyncio_worker
-            from tests.helpers import slow_build_marker
+            from tests.helpers import NeverConnects, slow_build_marker
 
-            _workers._HANDLER_DRAIN_GRACE = 1.0  # the build below outlasts it
-            addr = {addr!r}
-            cfg = WorkerConfig(
-                ipc_addr=addr,
-                factory_bytes=dill.dumps(
-                    functools.partial(slow_build_marker, {str(marker)!r}, 2.0)
-                ),
-            )
-            worker = threading.Thread(target=asyncio_worker, args=(cfg,), daemon=True)
-            worker.start()
             ctx = zmq.Context()
-            client = ctx.socket(zmq.DEALER)
-            for _ in range(200):
-                if __import__("os").path.exists(addr[6:]):
-                    break
-                time.sleep(0.05)
-            client.connect(addr)
+
+            def run(label, addr, factory, deadline, wait):
+                cfg = WorkerConfig(ipc_addr=addr, factory_bytes=dill.dumps(factory))
+                worker = threading.Thread(
+                    target=asyncio_worker, args=(cfg,), daemon=True
+                )
+                worker.start()
+                client = ctx.socket(zmq.DEALER)
+                for _ in range(200):
+                    if os.path.exists(addr[6:]):
+                        break
+                    time.sleep(0.05)
+                client.connect(addr)
+                req = SmartPickle.dumps(("ping", (), {{}}, time.monotonic() + deadline))
+                client.send_multipart([(1).to_bytes(8), req])
+                if client.poll(wait * 1000):
+                    reply = SmartPickle.loads(client.recv_multipart()[2])
+                    print(label, "REPLY", type(reply).__name__, flush=True)
+                client.send_multipart([b"0", SHUTDOWN])
+                worker.join(timeout=30)
+                print(label, "ALIVE" if worker.is_alive() else "DEAD", flush=True)
+                client.close(linger=0)
+
             # A deadline long enough that the handler is still waiting on the
             # build when the shutdown drain gives up on it.
-            req = SmartPickle.dumps(("ping", (), {{}}, time.monotonic() + 120))
-            client.send_multipart([(1).to_bytes(8), req])
-            time.sleep(0.5)
-            client.send_multipart([b"0", SHUTDOWN])
-            worker.join(timeout=30)
-            print("WORKER DEAD" if not worker.is_alive() else "WORKER ALIVE", flush=True)
-            client.close(linger=0)
+            _workers._HANDLER_DRAIN_GRACE = 1.0  # the build below outlasts it
+            run("drain", {addrs[0]!r},
+                functools.partial(slow_build_marker, {str(marker)!r}, 2.0), 120, 0.5)
+
+            _workers._HANDLER_DRAIN_GRACE = _workers._BUILD_DRAIN_GRACE = 0.5
+            run("never", {addrs[1]!r},
+                functools.partial(NeverConnects, {str(marker)!r}), 0.3, 10)
             ctx.term()
             """
         )
@@ -595,41 +441,27 @@ class TestHandlersStopBeforeDispose:
             cwd=str(pathlib.Path(__file__).resolve().parent.parent),
             timeout=90,
         )
-        with contextlib.suppress(OSError):
-            os.unlink(addr.removeprefix("ipc://"))
-        assert "WORKER DEAD" in proc.stdout, (proc.returncode, proc.stderr[-800:])
+        for addr in addrs:
+            with contextlib.suppress(OSError):
+                os.unlink(addr.removeprefix("ipc://"))
+        out = proc.stdout.splitlines()
+        assert "drain DEAD" in out, (proc.returncode, proc.stdout, proc.stderr[-800:])
+        assert "never REPLY TimeoutError" in out, (proc.stdout, proc.stderr[-800:])
+        assert "never DEAD" in out, (proc.stdout, proc.stderr[-800:])
         events = marker.read_text().split() if marker.exists() else []
         assert "closed" in events, f"the dispose never saw the build's client: {events}"
         assert "called" not in events, f"a call ran against a closing client: {events}"
+        assert "connecting" in events, f"the build failed before connect(): {events}"
 
 
 class TestSlotAccounting:
     def test_a_refused_invocation_spawn_gives_the_slot_back(self, monkeypatch):
-        """The slot is released by a link on the invoking greenlet, so a spawn
-        the hub refuses left nothing to release it: with max_concurrency=1 the
-        one slot stayed taken and every later call waited out its deadline."""
-        import tempfile
-        import uuid
-
-        import dill
-        import gevent
+        """The slot is released by a link on the invoking greenlet: a spawn the hub
+        refuses must still release it (max_concurrency=1)."""
         import gevent.pool
-        import zmq.green
-
-        from gisolate._workers import WorkerConfig, gevent_worker
 
         from .helpers import adder_factory
 
-        addr = f"ipc://{tempfile.gettempdir()}/gi-slot-{uuid.uuid4().hex[:8]}.sock"
-        worker = gevent.spawn(
-            gevent_worker,
-            WorkerConfig(
-                ipc_addr=addr,
-                factory_bytes=dill.dumps(adder_factory),
-                max_concurrency=1,
-            ),
-            {},
-        )
         real_spawn = gevent.pool.Group.spawn
         refuse = [True]
 
@@ -639,14 +471,7 @@ class TestSlotAccounting:
                 raise RuntimeError("the hub refused a greenlet")
             return real_spawn(self, fn, *args, **kwargs)
 
-        ctx = zmq.green.Context()
-        client = ctx.socket(zmq.DEALER)
-        try:
-            for _ in range(200):
-                if os.path.exists(addr.removeprefix("ipc://")):
-                    break
-                gevent.sleep(0.05)
-            client.connect(addr)
+        with _raw_worker(adder_factory, max_concurrency=1) as (_, client):
             monkeypatch.setattr(gevent.pool.Group, "spawn", maybe_refuse)
             req = SmartPickle.dumps(("add", (1, 1), {}, time.monotonic() + 10))
             client.send_multipart([(1).to_bytes(8), req])
@@ -660,47 +485,22 @@ class TestSlotAccounting:
             assert client.poll(10_000), "the slot was never given back"
             reply = client.recv_multipart()
             assert reply[1] == OK and SmartPickle.loads(reply[2]) == 5
-        finally:
-            client.close(linger=0)
-            ctx.term()
-            worker.kill(block=True, timeout=5)
-            with contextlib.suppress(OSError):
-                os.unlink(addr.removeprefix("ipc://"))
 
 
 class TestRawlinkRefused:
     def test_a_refused_link_kills_the_invocation_it_would_release(
         self, monkeypatch, tmp_path
     ):
-        """The spawn took, so _invoke was scheduled: releasing the slot and
-        answering with an error left the call RUNNING — its side effects landed
-        behind a reply that said they had not, and a second call could run
-        beside it through max_concurrency=1."""
+        """The spawn took, so _invoke was scheduled: answering with an error must
+        not leave the call running behind it or its slot reusable."""
         import functools
-        import tempfile
-        import uuid
 
-        import dill
         import gevent
         import gevent.pool
-        import zmq.green
-
-        from gisolate._workers import WorkerConfig, gevent_worker
 
         from .helpers import Marker
 
         marker = tmp_path / "ran.txt"
-        addr = f"ipc://{tempfile.gettempdir()}/gi-link-{uuid.uuid4().hex[:8]}.sock"
-        worker = gevent.spawn(
-            gevent_worker,
-            WorkerConfig(
-                ipc_addr=addr,
-                factory_bytes=dill.dumps(functools.partial(Marker, str(marker))),
-                max_concurrency=1,
-            ),
-            {},
-        )
-
         real_spawn = gevent.pool.Group.spawn
         refuse = [True]
 
@@ -721,16 +521,8 @@ class TestRawlinkRefused:
                 return LinkRefused(g)
             return g
 
-        import zmq
-
-        ctx = zmq.green.Context()
-        client = ctx.socket(zmq.DEALER)
-        try:
-            for _ in range(200):
-                if os.path.exists(addr.removeprefix("ipc://")):
-                    break
-                gevent.sleep(0.05)
-            client.connect(addr)
+        factory = functools.partial(Marker, str(marker))
+        with _raw_worker(factory, max_concurrency=1) as (_, client):
             monkeypatch.setattr(gevent.pool.Group, "spawn", wrap)
             req = SmartPickle.dumps(("mark", (), {}, time.monotonic() + 10))
             client.send_multipart([(1).to_bytes(8), req])
@@ -748,44 +540,18 @@ class TestRawlinkRefused:
             assert client.poll(10_000), "the slot was never given back"
             reply = client.recv_multipart()
             assert reply[1] == OK and SmartPickle.loads(reply[2]) == "pong"
-        finally:
-            client.close(linger=0)
-            ctx.term()
-            worker.kill(block=True, timeout=5)
-            with contextlib.suppress(OSError):
-                os.unlink(addr.removeprefix("ipc://"))
 
     def test_a_refused_kill_still_gives_the_slot_back(self, monkeypatch, tmp_path):
-        """The kill can itself refuse under the same pressure that broke the
-        link. Skipping the release then wedged max_concurrency=1 for the life
-        of the worker — the call runs anyway (the kill failed), but the slot
-        must come back."""
+        """The kill can itself refuse under the same pressure: the slot must still
+        come back even though the call runs anyway."""
         import functools
-        import tempfile
-        import uuid
 
-        import dill
         import gevent
         import gevent.pool
-        import zmq
-        import zmq.green
-
-        from gisolate._workers import WorkerConfig, gevent_worker
 
         from .helpers import Marker
 
         marker = tmp_path / "ran.txt"
-        addr = f"ipc://{tempfile.gettempdir()}/gi-kill-{uuid.uuid4().hex[:8]}.sock"
-        worker = gevent.spawn(
-            gevent_worker,
-            WorkerConfig(
-                ipc_addr=addr,
-                factory_bytes=dill.dumps(functools.partial(Marker, str(marker))),
-                max_concurrency=1,
-            ),
-            {},
-        )
-
         real_spawn = gevent.pool.Group.spawn
         refuse = [True]
         kills = []
@@ -811,14 +577,8 @@ class TestRawlinkRefused:
                 return EverythingRefused(g)
             return g
 
-        ctx = zmq.green.Context()
-        client = ctx.socket(zmq.DEALER)
-        try:
-            for _ in range(200):
-                if os.path.exists(addr.removeprefix("ipc://")):
-                    break
-                gevent.sleep(0.05)
-            client.connect(addr)
+        factory = functools.partial(Marker, str(marker))
+        with _raw_worker(factory, max_concurrency=1) as (_, client):
             monkeypatch.setattr(gevent.pool.Group, "spawn", wrap)
             req = SmartPickle.dumps(("mark", (), {}, time.monotonic() + 10))
             client.send_multipart([(1).to_bytes(8), req])
@@ -839,40 +599,18 @@ class TestRawlinkRefused:
             assert kills, "the rollback never tried the kill"
             gevent.sleep(0.2)
             assert marker.exists(), "the surviving invocation never ran"
-        finally:
-            client.close(linger=0)
-            ctx.term()
-            worker.kill(block=True, timeout=5)
-            with contextlib.suppress(OSError):
-                os.unlink(addr.removeprefix("ipc://"))
 
 
 class TestAdmissionRefused:
     def test_a_refused_handler_spawn_answers_instead_of_ending_the_worker(
         self, monkeypatch
     ):
-        """handlers.spawn(handle, ...) in the request loop had no guard: a
-        spawn the hub refuses unwound the worker and closed its transport —
-        under serve() a host every attached process shares."""
-        import tempfile
-        import uuid
-
-        import dill
-        import gevent
+        """handlers.spawn in the request loop is guarded: a spawn the hub refuses
+        must not unwind the worker and close its shared transport."""
         import gevent.pool
-        import zmq
-        import zmq.green
-
-        from gisolate._workers import WorkerConfig, gevent_worker
 
         from .helpers import adder_factory
 
-        addr = f"ipc://{tempfile.gettempdir()}/gi-adm-{uuid.uuid4().hex[:8]}.sock"
-        worker = gevent.spawn(
-            gevent_worker,
-            WorkerConfig(ipc_addr=addr, factory_bytes=dill.dumps(adder_factory)),
-            {},
-        )
         real_spawn = gevent.pool.Group.spawn
         refuse = [True]
 
@@ -882,14 +620,7 @@ class TestAdmissionRefused:
                 raise MemoryError("the hub refused a greenlet")
             return real_spawn(group, fn, *args, **kwargs)
 
-        ctx = zmq.green.Context()
-        client = ctx.socket(zmq.DEALER)
-        try:
-            for _ in range(200):
-                if os.path.exists(addr.removeprefix("ipc://")):
-                    break
-                gevent.sleep(0.05)
-            client.connect(addr)
+        with _raw_worker(adder_factory) as (_, client):
             monkeypatch.setattr(gevent.pool.Group, "spawn", maybe_refuse)
             req = SmartPickle.dumps(("add", (1, 1), {}, time.monotonic() + 10))
             client.send_multipart([(1).to_bytes(8), req])
@@ -903,43 +634,17 @@ class TestAdmissionRefused:
             assert client.poll(10_000), "the worker died with the refused spawn"
             reply = client.recv_multipart()
             assert reply[1] == OK and SmartPickle.loads(reply[2]) == 5
-        finally:
-            client.close(linger=0)
-            ctx.term()
-            worker.kill(block=True, timeout=5)
-            with contextlib.suppress(OSError):
-                os.unlink(addr.removeprefix("ipc://"))
 
     def test_a_refused_task_answers_instead_of_ending_the_asyncio_worker(
         self, monkeypatch
     ):
-        """asyncio.create_task in the request loop had the same gap: an
-        installed task factory refusing a handler unwound asyncio.run and the
-        worker with it."""
+        """The same for asyncio.create_task: a task factory refusing a handler must
+        not unwind the worker."""
         import asyncio
-        import tempfile
-        import uuid
 
-        import dill
         import gevent
-        import gevent.monkey
-        import zmq
-        import zmq.green
-
-        from gisolate._workers import WorkerConfig, asyncio_worker
 
         from .helpers import adder_factory
-
-        Thread = gevent.monkey.get_original("threading", "Thread")
-        addr = f"ipc://{tempfile.gettempdir()}/gi-atask-{uuid.uuid4().hex[:8]}.sock"
-        worker = Thread(
-            target=asyncio_worker,
-            args=(
-                WorkerConfig(ipc_addr=addr, factory_bytes=dill.dumps(adder_factory)),
-            ),
-            daemon=True,
-        )
-        worker.start()
 
         real_create = asyncio.create_task
         refuse = [True]
@@ -950,14 +655,7 @@ class TestAdmissionRefused:
                 raise MemoryError("the task factory refused")
             return real_create(coro, **kwargs)
 
-        ctx = zmq.green.Context()
-        client = ctx.socket(zmq.DEALER)
-        try:
-            for _ in range(200):
-                if os.path.exists(addr.removeprefix("ipc://")):
-                    break
-                gevent.sleep(0.05)
-            client.connect(addr)
+        with _raw_worker(adder_factory, use_asyncio=True) as (worker, client):
             monkeypatch.setattr(asyncio, "create_task", maybe_refuse)
             req = SmartPickle.dumps(("add", (1, 1), {}, time.monotonic() + 10))
             client.send_multipart([(1).to_bytes(8), req])
@@ -976,8 +674,3 @@ class TestAdmissionRefused:
             while worker.is_alive() and time.monotonic() < deadline:
                 gevent.sleep(0.1)
             assert not worker.is_alive()
-        finally:
-            client.close(linger=0)
-            ctx.term()
-            with contextlib.suppress(OSError):
-                os.unlink(addr.removeprefix("ipc://"))

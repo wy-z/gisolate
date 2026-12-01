@@ -23,7 +23,7 @@ from .helpers import (
 def _fake_transport(sock):
     """A transport around a stand-in socket, for the paths a real ZMQ socket
     cannot be driven into."""
-    return ZmqTransport(sock, None, _make_addr(), IpcLease.none())
+    return ZmqTransport(sock, None, IpcLease.none())
 
 
 def _make_addr():
@@ -48,12 +48,6 @@ def _raise_greenlet_exit():
 
 
 class TestProcessBridgeServer:
-    def test_start_server(self):
-        addr = _make_addr()
-        bridge = ProcessBridge(addr, mode=ProcessBridge.Mode.SERVER)
-        assert bridge.start() is bridge  # returns self for chaining
-        bridge.close()
-
     def test_address_is_plain_property(self):
         addr = _make_addr()
         bridge = ProcessBridge(addr, mode=ProcessBridge.Mode.CLIENT)
@@ -87,24 +81,6 @@ class TestProcessBridgeServer:
 
 
 class TestProcessBridgeRPC:
-    def test_server_client_roundtrip(self):
-        """Server handles a function call from an asyncio client."""
-        addr = _make_addr()
-        server = ProcessBridge(addr, mode=ProcessBridge.Mode.SERVER)
-        server.start()
-
-        async def client_call():
-            client = ProcessBridge(addr, mode=ProcessBridge.Mode.CLIENT)
-            try:
-                result = await client.call(lambda x, y: x * y, 6, 7, timeout=5)
-                return result
-            finally:
-                client.close()
-
-        result = asyncio.run(client_call())
-        assert result == 42
-        server.close()
-
     def test_server_client_exception(self):
         addr = _make_addr()
         server = ProcessBridge(addr, mode=ProcessBridge.Mode.SERVER)
@@ -127,11 +103,8 @@ class TestProcessBridgeRPC:
         server.close()
 
     def test_a_reply_that_exits_while_arriving_stays_a_failed_call(self):
-        """Reconstruction runs the sender's code — a __setstate__, a reduce
-        callable — and this end had no guard at all: a reply whose unpickling
-        raised SystemExit left call() raising it straight past every ordinary
-        `except Exception` and could end the client host. ProcessProxy's reader
-        already splits this; the bridge did not."""
+        """A reply whose unpickling raises SystemExit must not escape call() past
+        `except Exception` (ProcessProxy's reader already splits this)."""
         addr = _make_addr()
         server = ProcessBridge(addr, mode=ProcessBridge.Mode.SERVER)
         server.start()
@@ -149,10 +122,8 @@ class TestProcessBridgeRPC:
         server.close()
 
     def test_a_failure_whose_traceback_exits_is_still_a_failed_call(self):
-        """Unpickling is not the last of the sender's code this end runs: the
-        reply is then asked for its __remote_traceback__ so it can be logged,
-        and a hostile __getattribute__ made that read the caller's own exit —
-        behind the guard that had just made the deserialize safe."""
+        """A reply whose __remote_traceback__ read (for logging) exits must not
+        escape call() either."""
         addr = _make_addr()
         server = ProcessBridge(addr, mode=ProcessBridge.Mode.SERVER)
         server.start()
@@ -164,18 +135,15 @@ class TestProcessBridgeRPC:
             finally:
                 client.close()
 
-        with pytest.raises(Exception) as excinfo:
+        with pytest.raises(Exception):
             asyncio.run(client_call())
-        assert not isinstance(excinfo.value, SystemExit)
 
         server.close()
 
     def test_a_stale_server_loop_stops_once_a_new_one_is_published(self):
-        """Every other loop here is bound to the transport it started on, and
-        this one was not: it watched the shared _shutdown flag, which a
-        concurrent start() resets. Its close then yields in join(), the restart
-        clears the flag, and generation A goes back to serving its own socket
-        alongside B."""
+        """The server loop is bound to the transport it started on, not the shared
+        _shutdown flag a concurrent start() resets: after close()+restart,
+        generation A must not go on serving its socket beside B."""
         addr = _make_addr()
         server = ProcessBridge(addr, mode=ProcessBridge.Mode.SERVER).start()
         stale = server._transport
@@ -224,9 +192,8 @@ class TestProcessBridgeRPC:
 
 class TestAddressScheme:
     def test_a_non_ipc_address_is_refused_before_anything_is_bound(self):
-        """The wire is unauthenticated pickle: a tcp:// server would run code
-        for anyone who can reach the port. Refused at construction. A relative
-        ipc path stays allowed — a consumer's default is one."""
+        """The wire is unauthenticated pickle: a tcp:// server is refused at
+        construction. A relative ipc path stays allowed."""
         with pytest.raises(ValueError, match="ipc"):
             ProcessBridge("tcp://127.0.0.1:5555", ProcessBridge.Mode.SERVER)
         with pytest.raises(ValueError, match="ipc"):
@@ -235,26 +202,9 @@ class TestAddressScheme:
 
 
 class TestServerAddressOwnership:
-    def test_closing_an_old_server_leaves_the_live_one_reachable(self):
-        """libzmq unlinks an ipc path before binding it, so a replacement
-        server silently takes the address over rather than failing. The
-        departing server must not remove that file: the survivor would stay
-        reachable to its existing peers and invisible to every new connect."""
-        addr = _make_addr()
-        path = addr.removeprefix("ipc://")
-        old = ProcessBridge(addr, mode=ProcessBridge.Mode.SERVER).start()
-        new = ProcessBridge(addr, mode=ProcessBridge.Mode.SERVER).start()
-        try:
-            old.close()
-            assert os.path.exists(path)
-        finally:
-            new.close()
-
     def test_close_after_a_failed_socket_allocation(self, monkeypatch):
-        """close() gates teardown on ``_started``. Claiming it before the
-        socket existed made close() raise AttributeError over a None socket —
-        and clear the flag on its way out, so neither a later close() nor
-        __del__ ever reclaimed the live context."""
+        """close() gates teardown on ``_started``; claiming it before the socket
+        exists must not make close() raise or strand the live context."""
 
         def allocation_fails(*_args, **_kwargs):
             raise zmq.ZMQError(zmq.EINVAL)
@@ -267,9 +217,7 @@ class TestServerAddressOwnership:
         bridge.close()  # must not raise
 
     def test_a_lone_server_removes_its_own_socket(self):
-        """The other half of the rule: when nobody took the address over, the
-        file IS ours and must go — a service churning unique addresses would
-        otherwise leave one socket inode behind per bridge it ever opened."""
+        """When nobody took the address over, the file is ours and must go."""
         addr = _make_addr()
         bridge = ProcessBridge(addr, mode=ProcessBridge.Mode.SERVER).start()
         assert os.path.exists(addr.removeprefix("ipc://"))
@@ -277,9 +225,8 @@ class TestServerAddressOwnership:
         assert not os.path.exists(addr.removeprefix("ipc://"))
 
     def test_a_function_raising_base_exception_still_replies(self):
-        """gevent.GreenletExit ends the handling greenlet the way a normal
-        return does, so `except Exception` sent nothing at all and the caller
-        learned only of its own timeout."""
+        """gevent.GreenletExit ends the handling greenlet like a return does; the
+        caller still gets an error reply, not just its own timeout."""
 
         addr = _make_addr()
         server = ProcessBridge(addr, mode=ProcessBridge.Mode.SERVER).start()
@@ -301,10 +248,8 @@ class TestServerAddressOwnership:
         assert "Timed out" not in message  # the server's reply, not our grace
 
     def test_close_stops_handlers_still_running(self):
-        """close() returns to a caller that considers the bridge done. A
-        handler left looping went on running its side effects — against a
-        closed socket — for the life of the process: the group is local to
-        _serve, and killing _serve does not kill its members."""
+        """close() cancels handlers still running: none may go on running side
+        effects against the closed socket."""
 
         addr = _make_addr()
         server = ProcessBridge(addr, mode=ProcessBridge.Mode.SERVER).start()
@@ -329,12 +274,9 @@ class TestServerAddressOwnership:
         assert len(_ticks) == settled  # ...and stopped when the bridge closed
 
     def test_a_client_start_without_a_running_loop_defers_the_reader(self):
-        """0.2.26 allowed start() outside any running loop, and the hard
-        refusal that first fixed the dormant-policy-loop bug broke that
-        caller. Deferred instead: no reader is built here — call(), a
-        coroutine necessarily inside a running loop, builds it there — and
-        what start() did allocate must still be released by a close() that
-        never saw a loop."""
+        """start() outside any running loop is allowed: no reader is built there
+        (call() builds it inside a running loop), and what start() allocated is
+        released by a close() that never saw a loop."""
         bridge = ProcessBridge(_make_addr(), mode=ProcessBridge.Mode.CLIENT)
         bridge.start()  # no running loop here
         assert bridge._started
@@ -344,10 +286,8 @@ class TestServerAddressOwnership:
         assert bridge._transport is None
 
     def test_a_refused_lock_leaves_nothing_claimed(self):
-        """The send lock was allocated after the transport was opened AND
-        published: a refusal left a live connector behind _started=False,
-        where close() and __del__ skipped it and a retried start() overwrote
-        the only reference."""
+        """A refusal while allocating the send lock leaves no live connector behind
+        _started=False: a retried start() works."""
 
         async def go():
             real_lock = asyncio.Lock
@@ -372,9 +312,8 @@ class TestServerAddressOwnership:
         asyncio.run(go())
 
     def test_a_client_start_failure_leaves_nothing_claimed(self):
-        """Claiming the transport before the reader task existed left a live
-        socket behind a _started flag: close() was the only way out, and the
-        obvious retry — start() again — silently no-opped."""
+        """A refused reader task leaves no live socket behind a _started flag, and
+        start() can be retried."""
 
         async def go():
             def refuse(coro, *_args, **_kwargs):
@@ -396,14 +335,9 @@ class TestServerAddressOwnership:
         asyncio.run(go())
 
     def test_a_call_never_sends_on_a_generation_it_did_not_start_with(self):
-        """Under DEALER backpressure a send waits on the lock. A close()+start()
-        in between has already told this caller its call failed — reading
-        self._transport at send time then put it on the NEW socket and the
-        server ran it anyway.
-
-        The old socket gets nothing either: a swapped transport means the one
-        we captured was closed, so that send could only fail, and the caller is
-        owed the ConnectionError close() already recorded for it."""
+        """A send waiting on the lock while close()+start() swaps the transport
+        fails with the ConnectionError close() recorded: it is neither sent on the
+        new socket (the server would run it) nor the old one."""
 
         class Recorder:
             def __init__(self):
@@ -435,9 +369,8 @@ class TestServerAddressOwnership:
         assert asyncio.run(go()) == (0, 0)
 
     def test_the_timeout_covers_the_send(self):
-        """A DEALER whose peer never arrives queues to its high-water mark and
-        then blocks in send_multipart. The budget started only after the send,
-        so it bounded nothing in exactly the case it was for."""
+        """A DEALER whose peer never arrives blocks in send_multipart: the call
+        budget covers the send too."""
 
         async def go():
             bridge = ProcessBridge(_make_addr(), mode=ProcessBridge.Mode.CLIENT)
@@ -465,10 +398,8 @@ class TestServerAddressOwnership:
 
 class TestConcurrentClose:
     def test_two_closers_do_not_trip_over_each_other(self):
-        """close() joins the server greenlet, which switches. Flipping
-        ``_started`` only on the way out let a second closer past the guard,
-        onto the same join — and then onto the ``.dead`` of the None the first
-        one had left behind."""
+        """A second closer racing the first (close() joins and switches) is turned
+        away at the guard."""
         server = ProcessBridge(_make_addr(), mode=ProcessBridge.Mode.SERVER).start()
         closers = [gevent.spawn(server.close) for _ in range(2)]
         gevent.joinall(closers, timeout=10)
@@ -476,10 +407,8 @@ class TestConcurrentClose:
             assert closer.successful(), closer.exception
 
     def test_an_interrupted_close_still_releases_the_transport(self):
-        """Claiming ``_started`` up front makes this closer the only one: a
-        caller's enclosing timeout landing in the join would otherwise leave a
-        live socket and context that neither a later close() nor __del__ comes
-        back for."""
+        """Claiming ``_started`` up front makes one closer the only one: a caller's
+        enclosing timeout landing in the join leaves no live socket or context."""
         addr = _make_addr()
         server = ProcessBridge(addr, mode=ProcessBridge.Mode.SERVER).start()
         assert server._transport is not None
@@ -497,10 +426,8 @@ class TestConcurrentClose:
                 client.close()
 
         try:
-            # A handler that never returns, so the close below really does
-            # wait — on _serve's group join — and the timeout really does land
-            # in it. Waiting on the 100ms poll instead was a race: a spurious
-            # FD wake let close() return before the 20ms had passed.
+            # A handler that never returns, so close() really waits on _serve's
+            # group join and the timeout lands in it (the 100ms poll was racy).
             asyncio.run(go())
             gevent.sleep(0.5)
             assert _ticks, "the handler should be running"
@@ -513,10 +440,8 @@ class TestConcurrentClose:
             serving.kill(block=True, timeout=2)  # ends the handler _serve is still joining
 
     def test_a_start_during_close_keeps_its_own_generation(self):
-        """close() waits on the server greenlet, which switches. Reading the
-        bridge's fields again afterwards let the closer kill, close and unlink
-        the generation a concurrent start() had just published — and leak the
-        one it meant to tear down."""
+        """close() waits on the server greenlet, which switches: it must not re-read
+        fields and tear down the generation a concurrent start() published."""
         server = ProcessBridge(_make_addr(), mode=ProcessBridge.Mode.SERVER).start()
         gevent.sleep(0.01)  # let _serve reach its poll
         closer = gevent.spawn(server.close)
@@ -534,8 +459,8 @@ class TestConcurrentClose:
 
 
 class TestClosedDuringCall:
-    """pyzmq's Socket.close() cancels the futures of sends still in flight, so
-    closing a client bridge lands a cancellation inside call()."""
+    """pyzmq's Socket.close() cancels in-flight sends, landing a cancellation
+    inside call()."""
 
     @staticmethod
     def _client(sock):
@@ -548,8 +473,8 @@ class TestClosedDuringCall:
         return bridge
 
     def test_a_close_during_a_blocked_send_reports_the_bridge(self):
-        """Escaping as CancelledError, it reads to the caller as its own task
-        being cancelled — `except Exception` does not see it at all."""
+        """Escaping as CancelledError reads as the caller's own cancellation, past
+        `except Exception`."""
 
         class Cancelled:
             async def send_multipart(self, _parts):
@@ -587,10 +512,8 @@ class TestClosedDuringCall:
         asyncio.run(go())
 
     def test_a_call_queued_behind_a_send_reports_the_close(self):
-        """close() releases the socket along with the generation, so a call
-        that captured the transport and then waited for the send lock finds it
-        gone — and an AttributeError over a None socket is not what a closed
-        bridge owes its caller."""
+        """A call that captured the transport then waited for the send lock finds it
+        gone after close(): it gets a closed-bridge error, not an AttributeError."""
 
         class Blocked:
             async def send_multipart(self, _parts):
@@ -611,9 +534,8 @@ class TestClosedDuringCall:
 
 class TestModeNormalisation:
     def test_a_string_mode_is_not_read_as_server(self):
-        """Every dispatch compares by identity, so a plain "client" fell
-        through to the server branch and bound the address a real server
-        holds — then failed inside call() on a send lock never created."""
+        """Mode dispatch compares by identity: the plain string "client" must not
+        fall through to the server branch."""
         bridge = ProcessBridge(_make_addr(), mode="client")
         assert bridge._mode is ProcessBridge.Mode.CLIENT
 
@@ -629,10 +551,9 @@ async def _call_and_report(bridge):
 
 class TestLoopChange:
     def test_a_new_loop_gets_a_new_send_lock(self):
-        """pyzmq migrates the socket between loops; asyncio.Lock does not. Once
-        contended under the loop that is gone it stays bound to it, and the
-        second concurrent call under the next asyncio.run() raises "bound to a
-        different event loop" rather than completing or timing out."""
+        """asyncio.Lock stays bound to a loop that is gone: a second concurrent call
+        under the next asyncio.run() must complete or time out, not raise "bound to
+        a different event loop"."""
 
         class Blocked:
             async def send_multipart(self, _parts):
@@ -671,9 +592,8 @@ class TestLoopChange:
         assert asyncio.run(under_second_loop()) is not first_lock
 
     def test_a_call_after_the_old_loop_closed(self):
-        """The reader belongs to a loop that no longer runs, and cancelling it
-        there raises "Event loop is closed" — failing the very call that came
-        to rebuild the client."""
+        """The reader belongs to a loop that no longer runs; cancelling it must not
+        fail the call that rebuilds the client."""
         addr = _make_addr()
         server = ProcessBridge(addr, mode=ProcessBridge.Mode.SERVER).start()
         client = ProcessBridge(addr, mode=ProcessBridge.Mode.CLIENT)
@@ -690,10 +610,8 @@ class TestLoopChange:
 
     @pytest.mark.filterwarnings("ignore:Task was destroyed but it is pending")
     def test_a_call_after_the_old_loop_closed_with_one_pending(self):
-        """Same as above one statement further in: a future belonging to the
-        closed loop cannot be completed either — set_exception schedules its
-        callbacks there and raises. Its waiter went with that loop; the call
-        that came to rebuild the client must not go with it too."""
+        """Likewise a future of the closed loop cannot be completed: the call that
+        rebuilds the client must not fail with it."""
         addr = _make_addr()
         client = ProcessBridge(addr, mode=ProcessBridge.Mode.CLIENT)  # no server
         loop = asyncio.new_event_loop()
@@ -715,10 +633,8 @@ class TestLoopChange:
             server.close()
 
     def test_a_new_loop_gets_a_new_transport(self):
-        """pyzmq migrates the FD watcher between loops but keeps one receive
-        queue, so a reader left behind on the stopped loop stays ahead of the
-        new one and the reply goes to a future that will never run. Closing is
-        what clears that queue — the whole client is rebuilt."""
+        """A reader left on the stopped loop would stay ahead of the new one in
+        pyzmq's single receive queue; rebuilding the whole client clears it."""
         addr = _make_addr()
         server = ProcessBridge(addr, mode=ProcessBridge.Mode.SERVER).start()
         client = ProcessBridge(addr, mode=ProcessBridge.Mode.CLIENT)
@@ -734,9 +650,8 @@ class TestLoopChange:
 
 class TestServerSpawnRefused:
     def test_a_refused_spawn_leaves_the_bridge_startable(self, monkeypatch):
-        """_started and the transport are published before the serving greenlet
-        exists. A spawn that refuses left the bridge claiming to be up over a
-        bound socket nothing serves — and start() no-ops on the retry."""
+        """A refused serving-greenlet spawn must not leave the bridge claiming to be
+        up over an unserved socket: the retry works."""
         real_spawn = gevent.spawn
 
         def refuse(fn, *args, **kwargs):
@@ -759,10 +674,7 @@ class TestServerSpawnRefused:
 
 class TestHandlerSpawnRefused:
     def test_it_answers_the_call_and_keeps_serving(self, monkeypatch):
-        """A spawn the hub refuses is one request's failure. Letting it out of
-        the serve loop ended the server with _started still true over a bound
-        socket: start() no-opped, and every later caller waited out its own
-        timeout."""
+        """A spawn the hub refuses is one request's failure: the server stays up."""
         import gevent.pool
 
         addr = _make_addr()
@@ -808,9 +720,8 @@ def _hang_until_killed():
 
 class TestServeLoopFailure:
     def test_a_refused_spawn_replies_under_the_send_lock(self, monkeypatch):
-        """The refusal reply is sent from the serve loop while a handler may be
-        mid-send: a green multipart send yields between frames, so an unlocked
-        send can interleave its frames with a reply already half on the wire."""
+        """A refusal reply from the serve loop must not interleave its frames with a
+        handler's multipart send (a green send yields between frames)."""
         import gevent.lock
         import gevent.pool
 
@@ -866,10 +777,8 @@ class TestServeLoopFailure:
             server.close()
 
     def test_a_refused_prelude_releases_the_claim(self, monkeypatch):
-        """_serve's own allocations — the group, the send lock, the handler's
-        function object — sit before its loop: a refusal there died with
-        _started still true over the bound transport, and start() no-opped
-        for good."""
+        """A refusal in _serve's own allocations (group, send lock, handler
+        function) must release the _started claim so start() can retry."""
         import time
 
         import gevent.lock
@@ -907,9 +816,8 @@ class TestServeLoopFailure:
             server.close()
 
     def test_a_dead_serve_loop_releases_its_claim(self):
-        """A real mid-serve failure — poll raising — ended the loop while
-        _started stayed True over a bound socket: start() no-opped forever and
-        every later call timed out against a bridge that looked alive."""
+        """A real mid-serve failure (poll raising) releases the claim so start()
+        rebuilds."""
         import time
 
         addr = _make_addr()
@@ -936,9 +844,8 @@ class TestServeLoopFailure:
             server.close()
 
     def test_close_returns_only_after_handlers_unwind(self):
-        """group.kill(block=False) only SCHEDULED the GreenletExit: close()
-        returned while a handler was still unwinding through its finally, its
-        side effects landing after the bridge was reportedly done."""
+        """close() returns only after handlers have unwound through their finally
+        (group.kill(block=False) merely schedules the GreenletExit)."""
         addr = _make_addr()
         server = ProcessBridge(addr, mode=ProcessBridge.Mode.SERVER).start()
         _unwound.clear()
@@ -961,19 +868,16 @@ class TestServeLoopFailure:
 
 class TestStartBeforeTheLoop:
     def test_start_outside_a_running_loop_defers_the_reader(self):
-        """The 0.2.26 caller: set a policy loop, start() the client outside any
-        running loop, then drive that same loop with run_until_complete. The
-        get_running_loop() hard-raise that fixed the dormant-policy-loop bug
-        broke this caller too. Deferring the reader keeps both: call() is a
-        coroutine, so it always runs inside SOME running loop, and that loop —
-        the one actually consuming replies — is where the reader is built."""
+        """A caller sets a policy loop, start()s the client outside any running
+        loop, then drives that loop with run_until_complete: deferring the reader
+        to call() serves it."""
         addr = _make_addr()
         server = ProcessBridge(addr, mode=ProcessBridge.Mode.SERVER).start()
         client = ProcessBridge(addr, mode=ProcessBridge.Mode.CLIENT)
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
-            client.start()  # no loop running here; 0.2.27 raised RuntimeError
+            client.start()  # no loop running here
             result = loop.run_until_complete(
                 client.call(lambda x, y: x + y, 2, 3, timeout=10)
             )

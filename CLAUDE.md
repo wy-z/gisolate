@@ -44,6 +44,6 @@ All source lives in `src/gisolate/`. Key modules:
 ## Key Design Patterns
 
 - **Unpatched primitives**: All cross-thread synchronization uses `gevent.monkey.get_original()` to get real threading primitives, not gevent-patched ones. This is critical for correctness.
-- **Main hub marshaling**: Operations that must run on the main gevent loop (start/stop/restart) are automatically marshaled via `_hub.run_on_main_hub()` when called from non-main threads.
-- **ZMQ protocol**: Request/response uses multipart messages with `_OK`/`_ERR`/`_SHUTDOWN` byte markers. Serialization via `SmartPickle` (tries pickle first, falls back to dill, remembers which types need dill).
+- **Main hub marshaling**: Operations that must run on the main gevent loop (stop/restart) are automatically marshaled via `_hub.run_on_main_hub()` when called from non-main threads.
+- **ZMQ protocol**: Request/response uses multipart messages with `_OK`/`_ERR`/`_SHUTDOWN` byte markers. Serialization via `SmartPickle` (pickle, falling back to dill per object; a one-byte tag tells `loads` which).
 - **Child worker selection**: `patch_kwargs=None` → asyncio worker; `patch_kwargs=dict(...)` → gevent worker with those monkey-patch settings.

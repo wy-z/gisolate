@@ -44,9 +44,8 @@ class TestAttach:
         with ProcessProxy.attach(address, timeout=15) as first:
             with ProcessProxy.attach(address, timeout=15) as second:
                 assert first.pid() == second.pid() == host_pid
-                # Request ids are a per-proxy counter, so two clients hand out
-                # the same ids independently — and here both are outstanding at
-                # once. Only the ROUTER's peer identity keeps the answers apart.
+                # Request ids are per-proxy counters, so only the ROUTER's peer
+                # identity keeps the answers of two outstanding clients apart.
                 slow = gevent.spawn(first.slow, 0.5)
                 quick = gevent.spawn(second.echo, "second")
                 assert (slow.get(timeout=20), quick.get(timeout=20)) == (
@@ -83,20 +82,16 @@ class TestAttach:
     def test_a_call_that_expired_before_the_host_existed_never_runs(
         self, spawn_ctx, tmp_path
     ):
-        # Attaching to an address nobody has bound is legal, so the request sits
-        # in the DEALER's queue until a host appears — possibly long after the
-        # caller gave up. The deadline travels with the request so that host
-        # rejects it instead of running it.
+        # Attaching to an unbound address is legal, so the request queues until
+        # a host appears; the deadline travels with it so that host rejects it.
         address = f"ipc://{_ZMQ_TMPDIR}/late-{uuid.uuid4().hex[:12]}.sock"
         marker = tmp_path / "ran"
         with ProcessProxy.attach(address, timeout=1) as proxy:
             with pytest.raises(TimeoutError):
                 proxy.mark()
             with host_process(spawn_ctx, serve_marker, address, str(marker)):
-                # A reply proves the host came up and this proxy reaches it, so
-                # the marker's absence means "rejected", not "never delivered".
-                # The host has one slot, so a wrongly admitted mark() would have
-                # had to finish before this ping could be answered.
+                # A reply proves the host came up, so the marker's absence means
+                # "rejected", not "never delivered".
                 assert proxy.with_timeout(20).ping() == "pong"
                 assert not marker.exists()
 
@@ -117,10 +112,8 @@ class TestAttach:
                 call()
 
     def test_a_host_that_cannot_bind_says_so(self):
-        # Not silence: serve() returning looks exactly like a clean shutdown,
-        # and the host process would exit 0 having served nothing. The missing
-        # directory is unique per run — if it ever existed, serve() would bind
-        # and block forever, hanging the suite rather than failing it.
+        # serve() returning looks like a clean shutdown (exit 0, nothing served).
+        # The missing directory is unique per run, so it can never be bound.
         missing = f"ipc://{_ZMQ_TMPDIR}/gone-{uuid.uuid4().hex[:12]}/x.sock"
         with pytest.raises(zmq.ZMQError):
             gisolate.serve(adder_factory, missing)

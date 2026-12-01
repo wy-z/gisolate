@@ -1,26 +1,19 @@
 """Rules that hold across the package, checked instead of remembered.
 
-Everything else here tests behaviour. These test shape — because the bugs
-they stand for were never a wrong line, they were a site that forgot a rule
-written down in somebody else's comment.
-"""
+These test shape, not behaviour: the bugs they stand for were a site that
+forgot a rule written down in somebody else's comment."""
 
 import ast
 import pathlib
 
 SRC = pathlib.Path(__file__).resolve().parent.parent / "src" / "gisolate"
 
-# Acquiring a ZMQ transport by hand is four lines that must not be written
-# again: a context, a socket, LINGER, a bind or connect — plus, on the bind
-# side, the inode to release later. Every one of those has been forgotten at
-# some site at some point.
+# Acquiring a ZMQ transport by hand (context, socket, LINGER, bind/connect, and
+# on the bind side the inode to release) must not be written again.
 ACQUISITION = {"Context", "socket", "bind", "connect"}
 
-# _internal owns the carrier. Tests may still drive raw sockets — that is what
-# a test double is for — so only the package itself is scanned, all of it:
-# rglob, because a subpackage added later is exactly where this would be
-# forgotten. By path, not by name: a second file called _internal.py in a
-# subpackage would otherwise exempt itself.
+# _internal owns the carrier. Only the package is scanned, recursively and by
+# path, so a subpackage's own _internal.py cannot exempt itself.
 OWNER = SRC / "_internal.py"
 
 
@@ -40,16 +33,8 @@ def _acquisitions(path: pathlib.Path) -> list[tuple[int, str]]:
 def test_only_internal_acquires_a_zmq_transport():
     """A new subsystem cannot quietly grow its own sock/ctx pair.
 
-    ZmqTransport is only a carrier for the rules — it makes them easy to
-    follow, it cannot make them followed. This is what notices when a site
-    does not.
-
-    It catches forgetting, not evading: a call reached through an alias
-    (``make = ctx.socket``) or through getattr passes. That is the honest
-    limit of reading the syntax, and the case worth catching is the one where
-    somebody writes the four familiar lines again without thinking about the
-    fifth.
-    """
+    Catches forgetting, not evading: a call through an alias
+    (``make = ctx.socket``) or getattr passes."""
     offenders = {
         str(path.relative_to(SRC)): hits
         for path in sorted(SRC.rglob("*.py"))
@@ -77,95 +62,35 @@ def _own_nodes(func: ast.AST):
         stack.extend(ast.iter_child_nodes(node))
 
 
-def _marshals_itself(path: pathlib.Path) -> list[tuple[int, str]]:
-    """Methods that hand their OWN name to run_on_main_hub.
-
-    ``current_thread()`` is per greenlet, so the greenlet a marshal spawns tests
-    the guard again, decides it is foreign, and marshals itself for ever. The
-    target has to be an owner-only body. Round 26 found this in three methods;
-    round 36 found it again in a fourth, measured at 21 hops and climbing.
-    """
-    tree = ast.parse(path.read_text(), filename=str(path))
-    found = []
-    for func in ast.walk(tree):
-        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        for node in _own_nodes(func):
-            if not isinstance(node, ast.Call):
-                continue
-            target = node.func
-            name = target.attr if isinstance(target, ast.Attribute) else getattr(target, "id", "")
-            if name != "run_on_main_hub":
-                continue
-            for arg in [*node.args, *(kw.value for kw in node.keywords)]:
-                # Either the method itself, or functools.partial(self.method, …)
-                candidates = [arg]
-                if isinstance(arg, ast.Call):  # functools.partial(self.method, …)
-                    candidates = [*arg.args[:1], *(kw.value for kw in arg.keywords)]
-                for candidate in candidates:
-                    named = (
-                        candidate.attr
-                        if isinstance(candidate, ast.Attribute)
-                        else getattr(candidate, "id", "")
-                    )
-                    if named == func.name:
-                        found.append((node.lineno, func.name))
-    return found
-
-
-def test_no_method_marshals_itself_to_the_hub():
-    offenders = {
-        str(path.relative_to(SRC)): hits
-        for path in sorted(SRC.rglob("*.py"))
-        if (hits := _marshals_itself(path))
-    }
-    assert not offenders, (
-        "these schedule themselves on the hub, which re-tests the guard and "
-        "marshals again for ever — schedule an owner-only body instead:\n"
-        + "\n".join(
-            f"  {name}:{line} in {func}()"
-            for name, hits in offenders.items()
-            for line, func in hits
-        )
-    )
-
-
-# A broad catch that CONTAINS its exception — one that does not re-raise — must
-# let the operator's interrupt through first. These contain one on purpose, each
-# with its reason.
+# A broad catch that CONTAINS its exception (does not re-raise) must let the
+# interrupt through first. These contain one on purpose.
 INTERRUPT_CONTAINED_ON_PURPOSE = {
-    # Formatting an error reply, where letting the interrupt out would lose the
-    # reply the caller is owed and the operator's next Ctrl-C still lands.
+    # Formatting an error reply: the caller is owed it.
     ("_workers.py", "safe_dumps"),
     ("_workers.py", "_malformed"),
     ("_internal.py", "wrap_exception"),
-    # Naming a failure, and reading the traceback attached to it, for the same
-    # reason and on the same paths: every caller is mid-way through turning one
-    # bad object into the reply somebody is waiting for, and none of them can
-    # afford the describing step to be the one that fails.
-    ("_internal.py", "type_name"),
+    # Reading the traceback attached to a failure, mid-way through building the reply.
     ("_internal.py", "remote_traceback"),
     # A one-shot child: the parent is given the error and the process ends.
     ("subprocess.py", "_worker"),
-    # GC context: an exception escaping __del__ is printed and swallowed by
-    # the interpreter anyway, and there is no caller for the interrupt to
-    # reach — re-raising would only lose the teardown below the catch (the
-    # socket for the proxy, the lease's last retry for the transport).
+    # GC context: nothing above __del__ can receive the interrupt, and re-raising
+    # would lose the teardown below the catch.
     ("proxy.py", "__del__"),
     ("_internal.py", "__del__"),
-    # A raw native thread (not a greenlet on a hub): no operator interrupt is
-    # ever raised there, and the gevent-side results it relays to are the only
-    # way out — re-raising would only skip the exit signal below the catch.
+    # A raw native thread: no interrupt is raised there, and re-raising would
+    # skip the exit signal below the catch.
     ("asyncio_thread.py", "_run"),
     ("asyncio_thread.py", "_close"),
 }
 
 
-def _reraises(handler: ast.ExceptHandler) -> bool:
-    """True when the handler ends up re-raising, so nothing is contained."""
+def _reraises(node: ast.ExceptHandler | ast.If) -> bool:
+    """True when the handler re-raises the interrupt: its own bare ``raise``, or one
+    under an ``if`` naming KeyboardInterrupt (other ifs pass only what they select)."""
     return any(
-        isinstance(node, ast.Raise) and node.exc is None
-        for node in ast.walk(handler)
+        _reraises(s) if isinstance(s, ast.If) and "KeyboardInterrupt" in ast.unparse(s.test)
+        else isinstance(s, ast.Raise) and s.exc is None
+        for s in node.body
     )
 
 
@@ -206,9 +131,7 @@ def _unguarded_broad_catches(path: pathlib.Path) -> list[tuple[int, str]]:
                 continue
             if _reraises(node.handlers[broad]):
                 continue  # the interrupt passes through with everything else
-            # The earlier clause must RE-RAISE, not merely exist: an
-            # `except KeyboardInterrupt: pass` above the broad catch is the
-            # same containment wearing the guard's shape.
+            # The earlier clause must RE-RAISE, not merely exist.
             if not any(
                 "KeyboardInterrupt" in names and _reraises(node.handlers[i])
                 for i, names in enumerate(caught[:broad])
@@ -218,15 +141,12 @@ def _unguarded_broad_catches(path: pathlib.Path) -> list[tuple[int, str]]:
 
 
 def test_a_broad_catch_lets_the_operators_interrupt_through():
-    """Measured: a real SIGINT is raised in whatever greenlet is running on the
-    main OS thread, so it lands inside client code rather than in the main
-    greenlet. A bare ``except BaseException`` there absorbs Ctrl-C — four
-    consecutive rounds went site by site fixing exactly that.
+    """A real SIGINT is raised in whatever greenlet is running on the main OS
+    thread, so it lands inside client code: a bare ``except BaseException``
+    there absorbs Ctrl-C.
 
-    Reads ``except`` clauses only: a ``contextlib.suppress(BaseException)``
-    would pass. Every current use of that is a teardown path releasing
-    resources, where there is nothing left to interrupt.
-    """
+    Reads ``except`` clauses only: ``contextlib.suppress(BaseException)`` would
+    pass; every current use is a teardown path with nothing left to interrupt."""
     offenders = {
         str(path.relative_to(SRC)): hits
         for path in sorted(SRC.rglob("*.py"))

@@ -29,14 +29,10 @@ class ThreadLocalProxy:
     def _get_instance(self):
         local = self._local
         if not hasattr(local, "instance"):
-            # Serialised, not merely re-checked: the factory opens things, which
-            # under gevent is a switch point, so two greenlets on this thread
-            # would otherwise BOTH build. Publishing one of them is not enough —
-            # this class has no close protocol, so the loser's descriptors would
-            # stay open for the life of the process. A gevent lock, because a
-            # native one is reentrant per thread and these are greenlets on one.
-            # The lock itself is created without yielding, so the greenlet that
-            # gets here first is the only one that can create it.
+            # Serialised, not just re-checked: the factory can switch, so two
+            # greenlets on this thread would both build, and with no close
+            # protocol the loser leaks. A gevent lock, since a native one is
+            # reentrant per thread. Creating it never yields, so it is unique.
             import gevent.lock
 
             lock = getattr(local, "lock", None)

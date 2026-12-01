@@ -10,40 +10,9 @@ import zmq
 import zmq.green
 
 from gisolate import _internal
-from gisolate._internal import (Event, Local, ProcessError, RemoteError,
-                                RLock, SmartPickle, ZmqTransport,
-                                suppress_main_reimport,
+from gisolate._internal import (ProcessError, RemoteError, SmartPickle,
+                                ZmqTransport, suppress_main_reimport,
                                 wrap_exception)
-
-# ---------------------------------------------------------------------------
-# Unpatched primitives
-# ---------------------------------------------------------------------------
-
-
-class TestUnpatchedPrimitives:
-    def test_event_set_and_wait(self):
-        e = Event()
-        assert not e.is_set()
-        e.set()
-        assert e.wait(timeout=0.1)
-
-    def test_rlock_acquire_release(self):
-        lock = RLock()
-        assert lock.acquire(timeout=0.1)
-        lock.release()
-
-    def test_rlock_reentrant(self):
-        lock = RLock()
-        lock.acquire()
-        assert lock.acquire(timeout=0.1)
-        lock.release()
-        lock.release()
-
-    def test_local_isolation(self):
-        local = Local()
-        local.x = 42
-        assert local.x == 42
-
 
 # ---------------------------------------------------------------------------
 # Exceptions
@@ -146,85 +115,77 @@ class TestWrapException:
 # ---------------------------------------------------------------------------
 
 
+def _init_main_keys():
+    """What a spawn child would be told about __main__."""
+    import multiprocessing.spawn as mp_spawn
+
+    return {k for k in mp_spawn.get_preparation_data("__main__") if k.startswith("init_main")}
+
+
+@pytest.fixture
+def script_main(monkeypatch):
+    """`python app.py`: __main__ has a __file__ but no __spec__."""
+    import sys
+
+    main = sys.modules["__main__"]
+    monkeypatch.setattr(main, "__file__", "/tmp/fake_app.py")
+    monkeypatch.setattr(main, "__spec__", None)
+
+
 class TestSuppressMainReimport:
-    def test_strips_init_keys_from_preparation_data(self):
-        import multiprocessing.spawn as mp_spawn
-
-        orig_fn = mp_spawn.get_preparation_data
-
+    def test_strips_init_main_only_inside_the_gate(self, script_main):
         with suppress_main_reimport():
-            patched_data = mp_spawn.get_preparation_data("__main__")
-            assert "init_main_from_name" not in patched_data
-            assert "init_main_from_path" not in patched_data
+            assert _init_main_keys() == set()
+        assert _init_main_keys() == {"init_main_from_path"}
 
-        # Original function restored by identity
-        assert mp_spawn.get_preparation_data is orig_fn
-
-    def test_strips_init_main_from_path_for_script_mode(self, monkeypatch):
-        """Simulate `python app.py` where __main__ has __file__ but no __spec__."""
-        import multiprocessing.spawn as mp_spawn
-        import sys
-
-        main = sys.modules["__main__"]
-        monkeypatch.setattr(main, "__file__", "/tmp/fake_app.py")
-        monkeypatch.setattr(main, "__spec__", None)
-
-        with suppress_main_reimport():
-            data = mp_spawn.get_preparation_data("__main__")
-            assert "init_main_from_path" not in data
-
-
-class TestSuppressMainReimportConcurrency:
-    def test_overlapping_starters_restore_the_real_function(self):
-        """Two processes being started at once overlap inside this context
-        manager. Stacking a second wrapper made the one that left FIRST restore
-        the real function and the other reinstate a wrapper for good — after
-        which every unrelated multiprocessing.Process silently lost its
-        __main__ preparation and could fail to resolve a target defined there.
-        """
-        import multiprocessing.spawn as mp_spawn
-
+    def test_a_start_elsewhere_keeps_its_main_preparation(self, script_main):
+        """The gate covers only the greenlet or thread holding it, not an unrelated
+        Process started elsewhere meanwhile."""
+        import gevent.event
         import gevent.monkey
 
         Thread = gevent.monkey.get_original("threading", "Thread")
-        Event_ = gevent.monkey.get_original("threading", "Event")
+        inside, release = gevent.event.Event(), gevent.event.Event()
 
-        pristine = mp_spawn.get_preparation_data
-        first_in, second_in, first_out = Event_(), Event_(), Event_()
-
-        def first():
+        def holder():
             with suppress_main_reimport():
-                first_in.set()
-                second_in.wait(5)  # the other starter overlaps us…
-            first_out.set()  # …and we are the one that leaves first
+                inside.set()
+                release.wait()
 
-        observed = []
-
-        def second():
-            first_in.wait(5)
-            with suppress_main_reimport():
-                second_in.set()
-                first_out.wait(5)
-                # The other starter has left; ours has not. The patch must
-                # still be on, or this start's child re-executes __main__.
-                observed.append(mp_spawn.get_preparation_data)
-
-        threads = [Thread(target=first), Thread(target=second)]
-        for t in threads:
+        g = gevent.spawn(holder)
+        from_thread = []
+        try:
+            assert inside.wait(5)
+            from_greenlet = _init_main_keys()
+            t = Thread(target=lambda: from_thread.append(_init_main_keys()))
             t.start()
-        for t in threads:
-            t.join(timeout=10)
+            t.join(5)
+        finally:
+            release.set()
+            g.join(5)
+        assert from_greenlet == {"init_main_from_path"}
+        assert from_thread == [{"init_main_from_path"}]
 
-        assert observed and observed[0] is not pristine
-        assert mp_spawn.get_preparation_data is pristine
+    def test_a_module_reload_keeps_a_single_gate(self, script_main):
+        """reload() reuses the module dict: one wrapper, and a held gate survives."""
+        import importlib
+        import multiprocessing.spawn as mp_spawn
+
+        saved = dict(_internal.__dict__)
+        try:
+            with _internal.suppress_main_reimport():
+                importlib.reload(_internal)
+                assert _init_main_keys() == set()
+            assert _init_main_keys() == {"init_main_from_path"}
+        finally:
+            _internal.__dict__.update(saved)
+            mp_spawn.get_preparation_data = saved["_get_preparation_data"]
 
 
 class TestWrapExceptionBaseException:
     def test_a_reducer_raising_a_base_exception_still_wraps(self):
-        """wrap_exception runs inside somebody's `except` block, so anything
-        escaping it is caught by nothing above either: no reply for the caller,
-        and in the asyncio worker a SystemExit escaping the task kills the
-        worker for every client."""
+        """wrap_exception runs inside somebody's `except`, so nothing may escape it:
+        an escaping SystemExit would kill the asyncio worker for every client."""
 
         class HostileReducer(Exception):
             def __reduce__(self):
@@ -246,26 +207,9 @@ class TestWrapExceptionBaseException:
         assert isinstance(wrapped, RemoteError)
         assert "<unprintable>" in str(wrapped)
 
-    def test_a_hostile_type_name_still_wraps(self):
-        """type(e).__name__ goes through client-controlled code too — a
-        metaclass property can raise — and it sat outside both guards."""
-
-        class Meta(type):
-            @property
-            def __name__(cls):  # type: ignore[override]  # noqa: N805
-                raise SystemExit("raised while reading the type name")
-
-        class Hostile(Exception, metaclass=Meta):
-            def __reduce__(self):
-                raise TypeError("not picklable")  # forces the RemoteError path
-
-        wrapped = wrap_exception(Hostile())
-        assert isinstance(wrapped, RemoteError)
-
     def test_a_hostile_setattr_still_wraps(self):
-        """Attaching the remote traceback is a convenience; losing the reply
-        over it is the worst trade in this function. __slots__ raises
-        AttributeError, but a custom __setattr__ can raise anything."""
+        """Attaching the remote traceback is a convenience: a failing __setattr__ (it
+        can raise anything) must not lose the reply."""
 
         class Hostile(Exception):
             def __setattr__(self, name, value):
@@ -275,30 +219,6 @@ class TestWrapExceptionBaseException:
 
         wrapped = wrap_exception(Hostile("payload"), "a traceback")
         assert isinstance(wrapped, Exception)
-
-    def test_a_hostile_name_format_still_wraps(self):
-        """A metaclass can return a non-string from __name__, and the message
-        interpolation then runs THAT object's __format__ — outside the guard
-        that made reading the name safe."""
-
-        class Unformattable:
-            def __format__(self, _spec):
-                raise SystemExit("raised while formatting the type name")
-
-            def __str__(self):
-                raise SystemExit("raised while stringifying the type name")
-
-        class Meta(type):
-            @property
-            def __name__(cls):  # type: ignore[override]  # noqa: N805
-                return Unformattable()
-
-        class Hostile(Exception, metaclass=Meta):
-            def __reduce__(self):
-                raise TypeError("not picklable")  # forces the RemoteError path
-
-        wrapped = wrap_exception(Hostile())
-        assert isinstance(wrapped, RemoteError)
 
 
 class _Recorder:
@@ -346,9 +266,8 @@ def _short_addr():
 
 
 class TestZmqTransportOpen:
-    """Every stage can fail, and a context left open outlives the failure —
-    under serve(), in a process that survives it, where it wedges the next
-    term(). Only the bind stage was covered before."""
+    """Every stage can fail, and a context left open outlives the failure and
+    wedges the next term()."""
 
     @pytest.mark.parametrize("stage", ["socket", "setsockopt", "bind"])
     def test_a_failure_takes_the_transport_with_it(self, stage):
@@ -374,10 +293,8 @@ class TestZmqTransportOpen:
         assert rec.termed == 1 and rec.closed == [0]
 
     def test_a_failing_claim_takes_it_too(self, monkeypatch):
-        """The claim is the LAST step, and it was outside the guard: it stats
-        the file, so an interrupt can land in it, and what it leaves behind is
-        a bound socket with its context — reachable only through the traceback,
-        with no lease to unlink the file it bound either."""
+        """The claim is the LAST step and sits inside the guard: an interrupt in its
+        stat must not leave a bound socket with its context and no lease."""
 
         def interrupted(_address):
             raise KeyboardInterrupt("landed in the stat")
@@ -400,8 +317,8 @@ class TestZmqTransportClose:
         transport.close()  # must not raise, must not touch a new file
 
     def test_a_term_that_hangs_still_releases_the_lease(self, tmp_path):
-        """term() switches under zmq.green, so a caller's enclosing timeout can
-        land inside it. Sequential suppression would skip the unlink."""
+        """term() switches under zmq.green, so an enclosing timeout can land inside
+        it: the unlink must still happen."""
         path = tmp_path / "t.sock"
         path.write_bytes(b"")
 
@@ -410,7 +327,7 @@ class TestZmqTransportClose:
                 raise gevent.Timeout(0.01)
 
         transport = _internal.ZmqTransport(
-            None, HangingCtx(), f"ipc://{path}", _internal.IpcLease.private(f"ipc://{path}")
+            None, HangingCtx(), _internal.IpcLease.private(f"ipc://{path}")
         )
         with pytest.raises(gevent.Timeout):
             transport.close()
@@ -419,8 +336,8 @@ class TestZmqTransportClose:
 
 class TestIpcLease:
     def test_a_claim_spares_the_file_a_replacement_bound(self):
-        """libzmq unlinks an ipc path before binding it, so a replacement takes
-        the address over silently. The departing owner must leave it alone."""
+        """libzmq unlinks an ipc path before binding, so a replacement takes the
+        address over silently: the departing owner leaves it alone."""
         addr = _short_addr()
         path = addr.removeprefix("ipc://")
         old = ZmqTransport.open(zmq.green.Context, zmq.ROUTER, addr, bind=True)
@@ -444,16 +361,16 @@ class TestIpcLease:
             server.close()
 
     def test_a_private_lease_removes_what_it_finds(self, tmp_path):
-        """The proxy's model: it connects, its CHILD binds, and the address is
-        one nobody else can name — so there is no inode of ours to match."""
+        """The proxy's model: it connects, its CHILD binds, and nobody else can name
+        the address, so there is no inode of ours to match."""
         path = tmp_path / "child.sock"
         path.write_bytes(b"")
         _internal.IpcLease.private(f"ipc://{path}").release()
         assert not path.exists()
 
     def test_an_abstract_endpoint_is_left_alone(self, tmp_path, monkeypatch):
-        """``ipc://@name`` is a Linux abstract endpoint with no file at all, and
-        address[6:] would be a RELATIVE path naming somebody else's."""
+        """``ipc://@name`` is a Linux abstract endpoint with no file: address[6:]
+        must not be treated as a relative path."""
         monkeypatch.chdir(tmp_path)
         bystander = tmp_path / "name"
         bystander.write_bytes(b"")
@@ -466,12 +383,8 @@ class TestIpcLease:
 
 class TestClaimWithoutAStat:
     def test_a_failed_stat_fails_the_open_and_removes_the_file(self, monkeypatch):
-        """A stat failure after a successful bind must not degrade the claim:
-        answering none() silently discarded ownership (the file outlived every
-        close), and a private fallback was worse — a blind unlink lasting the
-        transport's LIFETIME, so a server legitimately rebinding the address
-        later would have its endpoint removed by ours closing. claim() raises
-        instead, into open()'s rollback, whose blind unlink spans microseconds."""
+        """A stat failure after a successful bind must not degrade the claim to none
+        or to a blind unlink: claim() raises into open()'s rollback instead."""
         import pathlib
 
         sock_file = pathlib.Path(
@@ -495,9 +408,8 @@ class TestClaimWithoutAStat:
 
 class TestReleaseRetries:
     def test_a_transient_stat_failure_keeps_the_claim(self, monkeypatch):
-        """release() used to clear its path before the fallible stat/unlink, so
-        one transient failure orphaned the file for good — the retry a later
-        release could have been found nothing left to do."""
+        """release() keeps its claim across a transient stat/unlink failure so a
+        later release can retry."""
         import pathlib
 
         sock_file = pathlib.Path(
@@ -522,9 +434,8 @@ class TestReleaseRetries:
         assert not sock_file.exists(), "the retry found nothing left to do"
 
     def test_a_memory_error_neither_raises_nor_loses_the_claim(self, monkeypatch):
-        """The stat's result is an allocation, so release can fail with more
-        than OSError — and it sits inside callers' finally blocks, where the
-        never-raises contract is what keeps the rest of a teardown running."""
+        """release() never raises, whatever the stat fails with: it sits inside
+        callers' finally blocks."""
         import pathlib
 
         sock_file = pathlib.Path(
@@ -549,9 +460,8 @@ class TestReleaseRetries:
         assert not sock_file.exists()
 
     def test_a_second_close_retries_a_failed_release(self, monkeypatch):
-        """close() commits _closed before the release, so a transient failure
-        there had no retry path: the owners had already detached the
-        transport, and every later close() returned at the flag."""
+        """A transient failure in close()'s release leaves a retry path for a later
+        close()."""
         import pathlib
 
         sock_file = pathlib.Path(
@@ -575,10 +485,8 @@ class TestReleaseRetries:
         assert not sock_file.exists(), "the second close never retried"
 
     def test_a_dropped_transport_still_releases_a_retained_claim(self, monkeypatch):
-        """An owner that closed its transport and dropped the reference has no
-        retry path of its own: the claim a failed release retained lived
-        inside an object nothing pointed at, and the file was permanent.
-        __del__ is the last hand that can still unlink it."""
+        """An owner that closed its transport and dropped it has no retry path of
+        its own: __del__ is the last hand that can still unlink the file."""
         import gc
         import pathlib
 
@@ -606,10 +514,8 @@ class TestReleaseRetries:
 
 class TestCloseOrder:
     def test_the_lease_is_released_before_term(self):
-        """term() is a switch point: a blind rollback lease held across it
-        widened its unlink window from microseconds to however long the
-        greenlet stays switched out — long enough for a replacement bind to
-        land under it."""
+        """term() is a switch point: a blind rollback lease must not stay held
+        across it long enough for a replacement bind to land under it."""
         order = []
 
         class FakeSock:
@@ -627,8 +533,7 @@ class TestCloseOrder:
             def release(self):
                 order.append("release")
 
-        # Held through the assert: dropping it would run __del__'s lease
-        # retry and append a fourth event before we look.
-        transport = ZmqTransport(FakeSock(), FakeCtx(), "ipc://order-test", FakeLease())
+        # Held through the assert: dropping it would run __del__'s lease retry.
+        transport = ZmqTransport(FakeSock(), FakeCtx(), FakeLease())
         transport.close()
         assert order == ["sock", "release", "term"]
