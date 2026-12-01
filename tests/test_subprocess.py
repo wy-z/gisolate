@@ -74,6 +74,8 @@ class TestStartFailureCleanup:
         monkeypatch.setattr(spawn_ctx.Process, "start", start)
         with pytest.raises(BaseException) as excinfo:
             run_in_subprocess(target, mp_context=spawn_ctx, timeout=5)
+        if target is slow_func:  # the real start completed: ours is the interrupt
+            assert excinfo.type is KeyboardInterrupt
         # Walk the traceback the way a caller holding the exception would.
         frames = []
         tb = excinfo.tb
