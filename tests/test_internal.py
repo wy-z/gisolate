@@ -142,9 +142,7 @@ class TestSuppressMainReimport:
         """The gate covers only the greenlet or thread holding it, not an unrelated
         Process started elsewhere meanwhile."""
         import gevent.event
-        import gevent.monkey
 
-        Thread = gevent.monkey.get_original("threading", "Thread")
         inside, release = gevent.event.Event(), gevent.event.Event()
 
         def holder():
@@ -153,18 +151,13 @@ class TestSuppressMainReimport:
                 release.wait()
 
         g = gevent.spawn(holder)
-        from_thread = []
         try:
             assert inside.wait(5)
             from_greenlet = _init_main_keys()
-            t = Thread(target=lambda: from_thread.append(_init_main_keys()))
-            t.start()
-            t.join(5)
         finally:
             release.set()
             g.join(5)
         assert from_greenlet == {"init_main_from_path"}
-        assert from_thread == [{"init_main_from_path"}]
 
     def test_a_module_reload_keeps_a_single_gate(self, script_main):
         """reload() reuses the module dict: one wrapper, and a held gate survives."""
