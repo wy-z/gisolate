@@ -282,10 +282,10 @@ class TestPubSubIntegration:
     def test_roundtrip_default_serializer(self):
         addr = _make_addr()
         bucket: list[tuple[str, Any]] = []
-        with _subscriber_thread(addr, [("v1.snap.", bucket)]):
-            with ProcessPublisher(addr) as pub:
-                # Give SUB a moment to actually establish its connection so
-                # the very first message is not lost (PUB drops without peer).
+        with ProcessPublisher(addr) as pub:
+            with _subscriber_thread(addr, [("v1.snap.", bucket)]):
+                # Bound first: a refused SUB connect retries 100-199 ms later.
+                # The sleep lets the subscription land; PUB drops until then.
                 gevent.sleep(0.2)
                 for i in range(5):
                     pub.publish("v1.snap.AAPL", {"i": i})
@@ -302,8 +302,8 @@ class TestPubSubIntegration:
         hb: list[tuple[str, Any]] = []
         # Two handlers under v1.snap. plus one for v1.heartbeat.
         subs = [("v1.snap.", snap), ("v1.snap.", snap2), ("v1.heartbeat.", hb)]
-        with _subscriber_thread(addr, subs):
-            with ProcessPublisher(addr) as pub:
+        with ProcessPublisher(addr) as pub:
+            with _subscriber_thread(addr, subs):
                 gevent.sleep(0.2)
                 pub.publish("v1.snap.AAPL", {"price": 1})
                 pub.publish("v1.heartbeat.gevent", {"ts": 123})
@@ -324,10 +324,10 @@ class TestPubSubIntegration:
         drop all messages."""
         addr = _make_addr()
         got: list[tuple[str, Any]] = []
-        with _subscriber_thread(
-            addr, [("v1.", got)], task_factory=asyncio.eager_task_factory
-        ):
-            with ProcessPublisher(addr) as pub:
+        with ProcessPublisher(addr) as pub:
+            with _subscriber_thread(
+                addr, [("v1.", got)], task_factory=asyncio.eager_task_factory
+            ):
                 gevent.sleep(0.2)
                 pub.publish("v1.snap", {"n": 1})
                 assert _wait_until(lambda: len(got) >= 1)
@@ -340,8 +340,8 @@ class TestPubSubIntegration:
         async def bad(_topic, _payload):
             raise RuntimeError("boom")
 
-        with _subscriber_thread(addr, [("v1.x.", bad), ("v1.x.", good)]):
-            with ProcessPublisher(addr) as pub:
+        with ProcessPublisher(addr) as pub:
+            with _subscriber_thread(addr, [("v1.x.", bad), ("v1.x.", good)]):
                 gevent.sleep(0.2)
                 for i in range(3):
                     pub.publish("v1.x.k", {"i": i})
@@ -378,10 +378,10 @@ class TestPubSubIntegration:
             asyncio.run(main())
 
         thread = threading.Thread(target=runner, daemon=True)
-        thread.start()
-        try:
-            assert ready.wait(2.0)
-            with ProcessPublisher(addr) as pub:
+        with ProcessPublisher(addr) as pub:
+            thread.start()
+            try:
+                assert ready.wait(2.0)
                 gevent.sleep(0.2)
                 pub.publish("v1.x.k", {"i": 0})
                 assert _wait_until(lambda: len(bucket) >= 1)
@@ -394,9 +394,9 @@ class TestPubSubIntegration:
                     pub.publish("v1.x.k", {"i": i + 1})
                 gevent.sleep(0.3)
                 assert len(bucket) == pre_count
-        finally:
-            stop.set()
-            thread.join(timeout=3)
+            finally:
+                stop.set()
+                thread.join(timeout=3)
 
     def test_handler_invoked_close_cleans_up(self):
         """Calling `await sub.close()` from inside a handler must not leak sock/ctx."""
@@ -426,26 +426,19 @@ class TestPubSubIntegration:
             asyncio.run(main())
 
         thread = threading.Thread(target=runner, daemon=True)
-        thread.start()
-        try:
-            assert ready.wait(2.0)
-            with ProcessPublisher(addr) as pub:
+        with ProcessPublisher(addr) as pub:
+            thread.start()
+            try:
+                assert ready.wait(2.0)
                 gevent.sleep(0.2)
-
-                def offered():
-                    # PUB drops everything until the subscription has
-                    # propagated, so keep offering rather than betting the test
-                    # on one message landing after a fixed sleep.
-                    pub.publish("v1.x.k", {"i": 1})
-                    return captured.get("entered", False)
-
-                assert _wait_until(offered, timeout=5.0)
+                pub.publish("v1.x.k", {"i": 1})
+                assert _wait_until(lambda: "entered" in captured)
                 # Give close() a moment to finish cleanup.
                 gevent.sleep(0.3)
                 assert captured["after_close_transport"] is None
-        finally:
-            stop.set()
-            thread.join(timeout=3)
+            finally:
+                stop.set()
+                thread.join(timeout=3)
 
     def test_handler_invoked_close_does_not_cancel_siblings(self):
         """`await sub.close()` from one handler must let sibling handlers finish (the
@@ -482,17 +475,17 @@ class TestPubSubIntegration:
             asyncio.run(main())
 
         thread = threading.Thread(target=runner, daemon=True)
-        thread.start()
-        try:
-            assert ready.wait(2.0)
-            with ProcessPublisher(addr) as pub:
+        with ProcessPublisher(addr) as pub:
+            thread.start()
+            try:
+                assert ready.wait(2.0)
                 gevent.sleep(0.2)
                 pub.publish("v1.x.k", {"i": 1})
                 # Sibling must complete, not get torn down by close()'s cancel.
                 assert _wait_until(sibling_finished.is_set, timeout=3.0)
-        finally:
-            stop.set()
-            thread.join(timeout=3)
+            finally:
+                stop.set()
+                thread.join(timeout=3)
 
     def test_handler_cancellederror_does_not_kill_reader(self):
         """A handler raising CancelledError must not kill the reader task."""
@@ -502,8 +495,8 @@ class TestPubSubIntegration:
         async def bad(_topic, _payload):
             raise asyncio.CancelledError("simulated")
 
-        with _subscriber_thread(addr, [("v1.x.", bad), ("v1.x.", good)]):
-            with ProcessPublisher(addr) as pub:
+        with ProcessPublisher(addr) as pub:
+            with _subscriber_thread(addr, [("v1.x.", bad), ("v1.x.", good)]):
                 gevent.sleep(0.2)
                 for i in range(3):
                     pub.publish("v1.x.k", {"i": i})
@@ -542,10 +535,10 @@ class TestPubSubIntegration:
             asyncio.run(main())
 
         thread = threading.Thread(target=runner, daemon=True)
-        thread.start()
-        try:
-            assert ready.wait(2.0)
-            with ProcessPublisher(addr) as pub:
+        with ProcessPublisher(addr) as pub:
+            thread.start()
+            try:
+                assert ready.wait(2.0)
                 gevent.sleep(0.2)
                 pub.publish("v1.x.k", {"i": 1})
                 assert _wait_until(lambda: len(bucket) >= 1)
@@ -556,9 +549,9 @@ class TestPubSubIntegration:
                 assert _wait_until(lambda: len(bucket) >= 2, timeout=3.0)
                 assert bucket[0] == ("v1.x.k", {"i": 1})
                 assert bucket[1] == ("v1.x.k", {"i": 2})
-        finally:
-            stop.set()
-            thread.join(timeout=3)
+            finally:
+                stop.set()
+                thread.join(timeout=3)
 
     def test_handler_close_then_restart_no_stale_reader(self):
         """close+start from inside a handler must not leave a stale reader live: the
@@ -597,10 +590,10 @@ class TestPubSubIntegration:
             asyncio.run(main())
 
         thread = threading.Thread(target=runner, daemon=True)
-        thread.start()
-        try:
-            assert ready.wait(2.0)
-            with ProcessPublisher(addr) as pub:
+        with ProcessPublisher(addr) as pub:
+            thread.start()
+            try:
+                assert ready.wait(2.0)
                 gevent.sleep(0.2)
                 pub.publish("v1.x.k", {"i": 0})
                 assert _wait_until(restarted.is_set, timeout=3.0)
@@ -614,17 +607,17 @@ class TestPubSubIntegration:
                 pub.publish("v1.x.k", {"i": 1})
                 assert _wait_until(lambda: len(bucket) >= 2, timeout=3.0)
                 assert bucket[1] == ("v1.x.k", {"i": 1})
-        finally:
-            stop.set()
-            thread.join(timeout=3)
+            finally:
+                stop.set()
+                thread.join(timeout=3)
 
     def test_custom_serializer_end_to_end(self):
         addr = _make_addr()
         bucket: list[tuple[str, Any]] = []
-        with _subscriber_thread(
-            addr, [("v1.json.", bucket)], serializer=JSONSerializer
-        ):
-            with ProcessPublisher(addr, serializer=JSONSerializer) as pub:
+        with ProcessPublisher(addr, serializer=JSONSerializer) as pub:
+            with _subscriber_thread(
+                addr, [("v1.json.", bucket)], serializer=JSONSerializer
+            ):
                 gevent.sleep(0.2)
                 pub.publish("v1.json.x", {"a": 1, "b": [1, 2, 3]})
                 assert _wait_until(lambda: len(bucket) >= 1)
