@@ -238,7 +238,7 @@ def _subscriber_thread(
 
         asyncio.run(main())
 
-    t = _RealThread(target=runner, daemon=True)
+    t = threading.Thread(target=runner, daemon=True)
     t.start()
     try:
         assert ready_evt.wait(2.0)
@@ -628,17 +628,11 @@ class TestPubSubIntegration:
 # Runtime matrix: every (pub_runtime, sub_runtime) combination
 # ---------------------------------------------------------------------------
 
-# conftest.py runs gevent.monkey.patch_all(). Under it, two asyncio.run()
-# calls in different OS threads collide on asyncio's running-loop TLS
-# (3.14 + gevent), so cross-runtime cases put the gevent side in a real OS
-# thread and run the asyncio side on the main thread.
-import gevent.monkey  # noqa: E402
-
-_RealThread = gevent.monkey.get_original("threading", "Thread")
-
 
 def _gevent_sub_in_thread(addr, prefix, bucket, ready, stop):
-    """Run a GEVENT subscriber in a real OS thread (own gevent hub)."""
+    """Run a GEVENT subscriber on a hub threadpool thread: a real OS thread
+    with its own hub. Under conftest.py's patch_all any Thread, even
+    get_original's, would start a greenlet on the main thread instead."""
 
     def runner():
         sub = ProcessSubscriber(addr, runtime=Runtime.GEVENT)
@@ -655,9 +649,7 @@ def _gevent_sub_in_thread(addr, prefix, bucket, ready, stop):
         finally:
             sub.close()
 
-    t = _RealThread(target=runner, daemon=True)
-    t.start()
-    return t
+    return gevent.get_hub().threadpool.spawn(runner)
 
 
 class TestRuntimeMatrix:
@@ -672,7 +664,8 @@ class TestRuntimeMatrix:
 
         sub_t = _gevent_sub_in_thread(addr, "v1.", bucket, ready, stop)
         try:
-            assert ready.wait(2.0)
+            # Polled like stop, so the pool thread's set() needs no cross-thread wake.
+            assert _wait_until(ready.is_set, timeout=2.0)
 
             async def producer():
                 async with ProcessPublisher(addr, runtime=Runtime.ASYNC) as pub:
@@ -685,7 +678,7 @@ class TestRuntimeMatrix:
             asyncio.run(producer())
         finally:
             stop.set()
-            sub_t.join(3)
+            sub_t.get(timeout=3)
 
         assert bucket, "no messages: asyncio -> gevent"
         assert bucket[0][0] == "v1.x"
